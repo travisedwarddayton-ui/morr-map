@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Where are you? · Matt's Off Road Recovery{% endblock %}
+{% block nav %}{% endblock %}
+{% block body %}
+<div class="wrap" style="max-width:62ch">
+  <h1>Show us exactly where you are</h1>
+  {% if status == 'closed' %}
+  <p class="warn">This job is closed. If you still need help, call the number that sent you this link.</p>
+  {% else %}
+  <p style="color:var(--ink-2)">This page reads your phone's own position, so the truck can drive straight to you instead of searching. Nothing is installed, and the link only works for this one job.</p>
+
+  <div id="fixbox" class="note">
+    <p class="label">Your position</p>
+    <div id="fixstatus">Asking your phone for its position…</div>
+    <div class="big" id="coords" hidden></div>
+    <div id="acc" class="m" style="font-family:var(--mono);font-size:12px;color:var(--ink-2)"></div>
+    <p style="font-size:13px;color:var(--ink-2);margin:8px 0 0">If you are talking to us on the phone, read the two numbers above out loud. We keep the last position we received even if your signal drops.</p>
+  </div>
+
+  <form id="f" class="form" enctype="multipart/form-data" method="post" action="/api/pins/{{ token }}">
+    <div id="described" hidden>
+      <label class="label" for="described_location">No position from the phone? Describe where you are</label>
+      <textarea id="described_location" name="described_location" rows="3" placeholder="Road or trail name, the last sign or landmark you passed, which turn you took, how far from the pavement"></textarea>
+    </div>
+    <label class="label" for="photo">A picture of the situation</label>
+    <input type="file" id="photo" name="photo" accept="image/*" capture="environment">
+    <div class="row">
+      <label class="label">Vehicle <input type="text" name="vehicle" placeholder="2019 Ford F-150"></label>
+      <label class="label">Drive <select name="drivetrain"><option value="">not sure</option><option value="2wd">2WD</option><option value="4wd">4WD</option><option value="awd">AWD</option></select></label>
+    </div>
+    <div class="row">
+      <label class="label">Stuck in <select name="stuck_in"><option value="">choose</option><option>sand</option><option>mud</option><option>snow</option><option>water</option><option>rocks</option><option>ditch</option><option>rolled over</option><option>broke down</option><option>other</option></select></label>
+      <label class="label">Callback number <input type="tel" name="callback" placeholder="Phone we can reach"></label>
+    </div>
+    <label class="label">Who is filling this in
+      <select name="reported_by"><option value="self">I am with the vehicle</option><option value="relay">I am calling for someone else</option></select>
+    </label>
+    <p style="font-size:13px;color:var(--ink-2);margin:0">Calling for someone else? Forward this same link to the person with the vehicle so their phone sends its own position.</p>
+    <input type="hidden" name="lat" id="lat"><input type="hidden" name="lon" id="lon"><input type="hidden" name="accuracy_m" id="accuracy_m"><input type="hidden" name="fixed_at" id="fixed_at"><input type="hidden" name="fix_source" id="fix_source" value="device">
+    <button type="submit" id="send">Send my position</button>
+    <div id="result"></div>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+{% if status != 'closed' %}
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  let best = null, sentSeq = 0, autoSent = false;
+  function show(pos) {
+    const c = pos.coords;
+    if (!best || c.accuracy <= best.coords.accuracy) best = pos;
+    $('coords').hidden = false;
+    $('coords').textContent = c.latitude.toFixed(5) + ', ' + c.longitude.toFixed(5);
+    $('acc').textContent = 'accurate to about ' + Math.round(c.accuracy) + ' m · read at ' + new Date(pos.timestamp).toLocaleTimeString();
+    $('fixstatus').textContent = 'Position found. Send it below, or wait a moment for a better fix.';
+    $('lat').value = c.latitude; $('lon').value = c.longitude; $('accuracy_m').value = c.accuracy;
+    $('fixed_at').value = new Date(pos.timestamp).toISOString(); $('fix_source').value = 'device';
+    if (!autoSent) { autoSent = true; send(true); }   // the first fix goes out at once, before the form; signal may not last
+  }
+  function fail(err) {
+    $('fixstatus').textContent = 'Your phone did not give a position (' + (err && err.message ? err.message : 'no fix') + '). Turn location on and reload, or describe where you are below.';
+    $('described').hidden = false; $('fix_source').value = 'described';
+  }
+  if ('geolocation' in navigator) {
+    navigator.geolocation.getCurrentPosition(show, fail, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+    navigator.geolocation.watchPosition(show, () => {}, { enableHighAccuracy: true, maximumAge: 5000 });
+  } else { fail({ message: 'no location support in this browser' }); }
+  $('described').hidden = false;   // always available: a description never hurts
+
+  async function send(silent) {
+    const fd = new FormData($('f'));
+    if (silent) fd.delete('photo');
+    if (!fd.get('lat') && !String(fd.get('described_location') || '').trim()) {
+      if (!silent) $('result').innerHTML = '<p class="warn">We need a position or a description before sending.</p>';
+      return;
+    }
+    try {
+      const r = await fetch($('f').action, { method: 'POST', body: fd });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || r.statusText);
+      sentSeq = j.seq;
+      if (!silent) $('result').innerHTML = '<p class="ok">Sent. The truck can see your position' + ($('photo').files.length ? ' and your picture' : '') + '. Keep this page open if you can; it keeps updating your position while you have signal.</p>';
+    } catch (e) {
+      if (!silent) $('result').innerHTML = '<p class="warn">Could not send (' + e.message + '). If you have signal, try again; if not, read your coordinates over the phone.</p>';
+    }
+  }
+  $('f').addEventListener('submit', ev => { ev.preventDefault(); send(false); });
+})();
+</script>
+{% endif %}
+{% endblock %}

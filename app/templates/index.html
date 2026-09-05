@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block title %}Stuck-vehicle map · Matt's Off Road Recovery{% endblock %}
+{% block body %}
+<div class="layout">
+  <aside class="side">
+    <h1>Where vehicles get stuck</h1>
+    <p style="margin:0;color:var(--ink-2)">Every marker is a place named on the channel; the number is how many filmed recoveries happened there. Click a place for its surface, season, vehicles and every job at the second it was named.</p>
+    <div class="facts">
+      <div><b id="f-jobs">{{ counts.get('jobs', 0) }}</b><span>jobs</span></div>
+      <div><b id="f-places">{{ counts.get('places_geocoded', 0) }}</b><span>places on map</span></div>
+      <div><b id="f-with">{{ counts.get('with_place', 0) }}</b><span>jobs with a place</span></div>
+    </div>
+    <div class="filters">
+      <label>Search place or title <input type="text" id="q" placeholder="Sand Hollow, Bronco, Babylon"></label>
+      <div class="row">
+        <label>Surface <select id="surface"><option value="">any</option></select></label>
+        <label>Vehicle <select id="vehicle_class"><option value="">any</option></select></label>
+      </div>
+      <div class="row">
+        <label>Cause <select id="cause"><option value="">any</option></select></label>
+        <label>Year <select id="year"><option value="">any</option></select></label>
+      </div>
+      <label><input type="checkbox" id="lowconf"> show places whose position still needs confirming</label>
+    </div>
+    <p class="label" style="margin-top:14px">Places by jobs <span id="n-match"></span></p>
+    <ul class="list" id="places"></ul>
+    <p class="label" style="margin-top:16px">Named but not on the map yet</p>
+    <p style="font-size:13px;color:var(--ink-2);margin:0 0 6px">Places the channel names that the map service could not place with confidence. They are listed, never guessed.</p>
+    <ul class="list" id="unplaced"></ul>
+    <p class="label" style="margin-top:16px">Data</p>
+    <p style="font-size:13px;color:var(--ink-2)">Built {{ generated_at[:10] }} from the channel archive. <a href="/api/map.json">map.json</a></p>
+  </aside>
+  <div id="map" role="application" aria-label="Map of recovery hotspots"></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(async function () {
+  const res = await fetch('/api/map.json');
+  const data = await res.json();
+  const jobs = data.jobs || [], places = data.places || [];
+  const byKey = {}; places.forEach(p => byKey[p.place_key] = p);
+
+  const map = L.map('map', { zoomControl: true, attributionControl: true });
+  const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '&copy; OpenStreetMap contributors' });
+  const topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17, attribution: '&copy; OpenStreetMap contributors, SRTM | OpenTopoMap (CC-BY-SA)' });
+  osm.addTo(map);
+  L.control.layers({ 'Streets': osm, 'Terrain': topo }, {}, { position: 'topright' }).addTo(map);
+  const layer = L.layerGroup().addTo(map);
+
+  const fill = (id, values) => { const s = document.getElementById(id); [...new Set(values)].filter(Boolean).sort().forEach(v => { const o = document.createElement('option'); o.value = v; o.textContent = v.replace(/_/g, ' '); s.appendChild(o); }); };
+  fill('surface', jobs.map(j => j.surface).filter(s => s !== 'unknown'));
+  fill('vehicle_class', jobs.map(j => j.vehicle_class).filter(s => s !== 'unknown'));
+  fill('cause', jobs.flatMap(j => j.causes).filter(c => c !== 'unknown'));
+  fill('year', jobs.map(j => String(j.year)).filter(y => y !== '0'));
+
+  function filtered() {
+    const q = document.getElementById('q').value.trim().toLowerCase();
+    const f = { surface: document.getElementById('surface').value, vehicle_class: document.getElementById('vehicle_class').value, cause: document.getElementById('cause').value, year: document.getElementById('year').value };
+    return jobs.filter(j => (!f.surface || j.surface === f.surface) && (!f.vehicle_class || j.vehicle_class === f.vehicle_class) && (!f.cause || j.causes.includes(f.cause)) && (!f.year || String(j.year) === f.year) && (!q || (j.title + ' ' + j.place_name + ' ' + j.region).toLowerCase().includes(q)));
+  }
+
+  function render() {
+    const js = filtered(), lowconf = document.getElementById('lowconf').checked;
+    const counts = {}; js.forEach(j => { if (j.place_key) counts[j.place_key] = (counts[j.place_key] || 0) + 1; });
+    layer.clearLayers();
+    const bounds = [];
+    const rows = Object.entries(counts).map(([k, n]) => [byKey[k], n]).filter(([p]) => p).sort((a, b) => b[1] - a[1]);
+    const list = document.getElementById('places'), un = document.getElementById('unplaced');
+    list.innerHTML = ''; un.innerHTML = '';
+    rows.forEach(([p, n]) => {
+      const placed = p.geocoded && p.lat != null && (p.confidence === 'high' || lowconf);
+      if (placed) {
+        const size = Math.min(54, 22 + Math.sqrt(n) * 5);
+        const icon = L.divIcon({ className: '', html: `<div class="marker-count ${p.confidence === 'high' ? '' : 'low'}" style="width:${size}px;height:${size}px;font-size:${Math.max(12, size / 2.6)}px">${n}</div>`, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+        const m = L.marker([p.lat, p.lon], { icon, title: p.place_name });
+        const surf = Object.entries(p.surfaces || {}).filter(([s]) => s !== 'unknown').sort((a, b) => b[1] - a[1]).map(([s, c]) => `${s} ${c}`).join(', ');
+        m.bindPopup(`<b>${p.place_name}</b>${p.region ? ', ' + p.region : ''}<br><span style="font-family:var(--mono);font-size:12px">${n} jobs${surf ? ' · ' + surf : ''}${p.confidence !== 'high' ? ' · position needs confirming' : ''}</span><br><a href="/p/${encodeURIComponent(p.place_key)}">Open place page</a>`);
+        m.addTo(layer); bounds.push([p.lat, p.lon]);
+        list.insertAdjacentHTML('beforeend', `<li><a href="/p/${encodeURIComponent(p.place_key)}">${p.place_name}${p.region ? ' <span style="color:var(--ink-2)">' + p.region + '</span>' : ''}</a><span class="count">${n}</span></li>`);
+      } else {
+        un.insertAdjacentHTML('beforeend', `<li><a href="/p/${encodeURIComponent(p.place_key)}">${p.place_name}${p.region ? ' <span style="color:var(--ink-2)">' + p.region + '</span>' : ''}</a><span class="count">${n}</span></li>`);
+      }
+    });
+    document.getElementById('n-match').textContent = `(${js.length} jobs match)`;
+    if (bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 11 });
+    else { const g = places.filter(p => p.geocoded && p.lat != null); if (g.length) map.setView([g.reduce((a, p) => a + p.lat, 0) / g.length, g.reduce((a, p) => a + p.lon, 0) / g.length], 6); else map.setView([0, 0], 2); }
+  }
+  ['q', 'surface', 'vehicle_class', 'cause', 'year', 'lowconf'].forEach(id => document.getElementById(id).addEventListener('input', render));
+  render();
+})();
+</script>
+{% endblock %}

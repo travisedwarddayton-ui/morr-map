@@ -1,0 +1,17 @@
+[Unit]
+Description=Matt's Off Road Recovery stuck-vehicle map (mor.realtimedata.ai origin, 127.0.0.1:8452)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+WorkingDirectory=/mnt/projects/dev/morr-map
+EnvironmentFile=/home/deathstar/.config/morr-map/env
+ExecStart=/mnt/projects/dev/morr-map/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8452 --workers 2 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=always
+RestartSec=3
+LimitNOFILE=16384
+
+[Install]
+WantedBy=default.target

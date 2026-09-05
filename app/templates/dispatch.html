@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Dispatch · Matt's Off Road Recovery map{% endblock %}
+{% block nav %}<a href="/">Map</a><a href="/dispatch">Dispatch</a>{% endblock %}
+{% block body %}
+<div class="layout">
+  <aside class="side">
+    <h1>Dispatch</h1>
+    <p style="color:var(--ink-2);margin:0 0 10px">Make a link, text it to the caller, and watch their pin arrive with its accuracy and picture. Then open it in navigation.</p>
+    <div class="form">
+      <label class="label">New job reference <input type="text" id="job_ref" placeholder="Caller name or ticket"></label>
+      <label class="label">Note <input type="text" id="note" placeholder="What they said on the phone"></label>
+      <button id="mk">Make a link to text</button>
+      <div id="mkout"></div>
+    </div>
+    <p class="label" style="margin-top:16px">Open jobs <span id="n-open"></span></p>
+    <div id="cards"></div>
+    <details style="margin-top:18px"><summary class="label" style="cursor:pointer">Fix a place on the public map</summary>
+      <div class="form" style="margin-top:8px">
+        <label class="label">Place key <input type="text" id="pk" placeholder="sand hollow|ut"></label>
+        <div class="row"><label class="label">Lat <input type="text" id="plat"></label><label class="label">Lon <input type="text" id="plon"></label></div>
+        <label class="label">Locals call it <input type="text" id="known"></label>
+        <label class="label">Aliases, comma separated <input type="text" id="aliases"></label>
+        <button class="quiet" id="curate">Save place</button>
+        <div id="curout" style="font-size:13px"></div>
+      </div>
+    </details>
+  </aside>
+  <div id="map"></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const token = params.get('token') || sessionStorage.getItem('morr_dispatch') || '';
+  if (params.get('token')) { sessionStorage.setItem('morr_dispatch', token); history.replaceState({}, '', '/dispatch'); }
+  const H = { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const map = L.map('map');
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+  const layer = L.layerGroup().addTo(map);
+  let base = null;
+
+  function fmtAge(s) { if (s == null) return ''; if (s < 90) return s + ' s ago'; if (s < 5400) return Math.round(s / 60) + ' min ago'; return (s / 3600).toFixed(1) + ' h ago'; }
+
+  async function load() {
+    const r = await fetch('/api/pins?status=all', { headers: H });
+    if (r.status === 401) { document.getElementById('cards').innerHTML = '<p class="warn">Dispatcher token missing or wrong. Open this page with ?token=… once.</p>'; return; }
+    const d = await r.json(); base = d.base;
+    layer.clearLayers(); const bounds = [];
+    if (base) { L.circleMarker([base.lat, base.lon], { radius: 6, color: '#EAE2D3' }).bindPopup('Base').addTo(layer); bounds.push([base.lat, base.lon]); }
+    const cards = document.getElementById('cards'); cards.innerHTML = '';
+    const open = d.intakes.filter(i => i.status !== 'closed');
+    document.getElementById('n-open').textContent = '(' + open.length + ')';
+    d.intakes.forEach(i => {
+      const l = i.latest;
+      if (l && i.status !== 'closed') {
+        const col = i.status === 'found' ? '#6ac47a' : '#F2C230';
+        L.circle([l.lat, l.lon], { radius: Math.max(l.accuracy_m, 5), color: col, fillColor: col, fillOpacity: .12, weight: 1 }).addTo(layer);
+        i.trail.forEach(t => L.circleMarker([t.lat, t.lon], { radius: 3, color: col, fillOpacity: .6, weight: 1 }).addTo(layer));
+        L.circleMarker([l.lat, l.lon], { radius: 8, color: col, fillColor: col, fillOpacity: .9 }).bindPopup('<b>' + (i.job_ref || i.token) + '</b><br>±' + Math.round(l.accuracy_m) + ' m · ' + fmtAge(l.age_s) + '<br><a href="' + l.google_maps + '">Google Maps</a> · <a href="' + l.apple_maps + '">Apple Maps</a>').addTo(layer);
+        bounds.push([l.lat, l.lon]);
+      }
+      const info = i.info || {};
+      cards.insertAdjacentHTML('beforeend', `<div class="pin-card">
+        <h3>${i.job_ref || i.token} <span class="chip">${i.status}</span></h3>
+        <div class="m">${i.note || ''}</div>
+        ${l ? `<div class="big" style="font-size:16px">${l.lat.toFixed(5)}, ${l.lon.toFixed(5)}</div>
+          <div class="m">±${Math.round(l.accuracy_m)} m · fixed ${fmtAge(l.age_s)}${l.last_known ? ' · <b style="color:#e0604d">last known, no newer fix</b>' : ''}${l.distance_from_base_km != null ? ' · ' + l.distance_from_base_km + ' km from base' : ''} · ${i.n_fixes} fixes</div>
+          <div style="margin:6px 0"><a class="btn" href="${l.google_maps}">Navigate (Google)</a> <a class="btn quiet" href="${l.apple_maps}">Apple Maps</a> <a class="btn quiet" href="${l.geo_uri}">geo:</a></div>`
+          : `<div class="warn">No device position yet.${i.described.length ? '' : ' Text them the link again or ask for the coordinates by voice.'}</div>`}
+        ${i.described.length ? '<div class="m">Described: ' + i.described.map(s => '"' + s.replace(/</g, '&lt;') + '"').join(' · ') + '</div>' : ''}
+        <div class="m">${['vehicle', 'drivetrain', 'stuck_in', 'callback', 'reported_by'].filter(k => info[k]).map(k => k.replace('_', ' ') + ': ' + String(info[k]).replace(/</g, '&lt;')).join(' · ')}</div>
+        ${i.photos.map(p => `<a href="${p}?token=${encodeURIComponent(token)}"><img src="${p}?token=${encodeURIComponent(token)}" alt="photo from the caller" loading="lazy"></a>`).join('')}
+        <div style="margin-top:8px"><button class="quiet" data-t="${i.token}" data-s="found">Found them</button> <button class="quiet" data-t="${i.token}" data-s="closed">Close</button> <button class="quiet" data-t="${i.token}" data-s="open">Reopen</button> <span class="m">link: ${location.origin}/locate/${i.token}</span></div>
+      </div>`);
+    });
+    cards.querySelectorAll('button[data-t]').forEach(b => b.addEventListener('click', async () => {
+      await fetch('/api/pins/' + b.dataset.t + '/status', { method: 'POST', headers: H, body: JSON.stringify({ status: b.dataset.s }) }); load();
+    }));
+    if (bounds.length) map.fitBounds(bounds, { padding: [40, 40], maxZoom: 13 });
+    else { const pr = await fetch('/api/places'); const g = ((await pr.json()).places || []).filter(p => p.geocoded && p.lat != null); if (g.length) map.setView([g.reduce((a, p) => a + p.lat, 0) / g.length, g.reduce((a, p) => a + p.lon, 0) / g.length], 6); else map.setView([0, 0], 2); }
+  }
+  document.getElementById('mk').addEventListener('click', async () => {
+    const r = await fetch('/api/intake', { method: 'POST', headers: H, body: JSON.stringify({ job_ref: document.getElementById('job_ref').value, note: document.getElementById('note').value }) });
+    const j = await r.json();
+    document.getElementById('mkout').innerHTML = r.ok ? '<div class="ok">Text this:<br><span class="big" style="font-size:14px">' + j.text + '</span></div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
+    load();
+  });
+  document.getElementById('curate').addEventListener('click', async () => {
+    const body = { known_as: document.getElementById('known').value, aliases: document.getElementById('aliases').value.split(',').map(s => s.trim()).filter(Boolean) };
+    if (document.getElementById('plat').value && document.getElementById('plon').value) { body.lat = document.getElementById('plat').value; body.lon = document.getElementById('plon').value; }
+    const r = await fetch('/api/places/' + encodeURIComponent(document.getElementById('pk').value), { method: 'POST', headers: H, body: JSON.stringify(body) });
+    const j = await r.json();
+    document.getElementById('curout').innerHTML = r.ok ? '<div class="ok">Saved (' + j.source + '). ' + j.note + '</div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
+  });
+  load(); setInterval(load, 20000);
+})();
+</script>
+{% endblock %}
