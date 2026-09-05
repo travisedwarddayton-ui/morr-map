@@ -69,6 +69,18 @@ def cmd_export(args):
     places = db.open_table("map_places").to_lance().to_table().to_pandas() \
         if "map_places" in set(db.list_tables().tables) else None
     jobs = jobs[jobs["is_recovery_job"]]
+    merged = {}
+    if places is not None and "merged_into" in places.columns:
+        merged = {r["place_key"]: r["merged_into"] for _, r in places.iterrows() if r.get("merged_into")}
+        # follow chains, never loop
+        for k in list(merged):
+            seen, cur = set(), k
+            while cur in merged and cur not in seen:
+                seen.add(cur)
+                cur = merged[cur]
+            merged[k] = cur
+        jobs = jobs.copy()
+        jobs["place_key"] = jobs["place_key"].map(lambda k: merged.get(k, k))
     pl = {}
     if places is not None:
         for _, p in places.iterrows():
@@ -115,7 +127,12 @@ def cmd_export(args):
                 p.update({"lat": src["lat"], "lon": src["lon"], "display_name": src["display_name"],
                           "geocoded": True, "confidence": src["confidence"],
                           "source": f"inherited:{src['place_key']}", "state": src["state"]})
-    places_out = [p for p in pl.values() if p["jobs"] > 0]
+    for src, dst in merged.items():
+        if dst in pl and src in pl:
+            name = pl[src]["place_name"]
+            if name and name not in pl[dst]["aliases"] and name != pl[dst]["place_name"]:
+                pl[dst]["aliases"].append(name)
+    places_out = [p for k, p in pl.items() if p["jobs"] > 0 and k not in merged]
     data = {"generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "pipeline_version": G.PIPELINE_VERSION,
             "counts": {"jobs": len(out_jobs), "grounded": int(sum(1 for j in out_jobs if j["grounded"])),
@@ -128,6 +145,35 @@ def cmd_export(args):
     tmp.write_text(json.dumps(data, default=str))
     tmp.replace(DATA / "map.json")
     log(json.dumps(data["counts"]))
+    return 0
+
+
+def cmd_reground(args):
+    """Apply the grounding corrections to records already written: a state the text never names
+    becomes unknown, a region equal to the place is dropped, and place_key is recomputed."""
+    import lancedb
+    import pyarrow as pa
+    db = lancedb.connect(G.LAKE)
+    t = db.open_table("map_jobs")
+    jobs = t.to_lance().to_table().to_pandas()
+    vids = db.open_table("videos").to_lance().to_table(columns=["video_id", "title", "description", "transcript"]).to_pandas().set_index("video_id")
+    changed = []
+    for _, j in jobs.iterrows():
+        v = vids.loc[j["video_id"]]
+        hay = G.norm(v["title"] + " " + (v["description"] or "") + " " + v["transcript"])
+        st = G.state_in_text(j["state"], hay)
+        rg = j["region"]
+        if rg and (G.norm(rg) in G.norm(j["place_name"] or "") or (j["place_name"] and G.norm(j["place_name"]) in G.norm(rg))):
+            rg = ""
+        key = G.place_key(j["place_name"], rg, st) if j["place_name"] else ""
+        if st != j["state"] or rg != j["region"] or key != j["place_key"]:
+            row = j.to_dict()
+            row.update({"state": st, "region": rg, "place_key": key})
+            changed.append(row)
+    if changed:
+        (t.merge_insert("video_id").when_matched_update_all()
+          .execute(pa.Table.from_pylist(changed, schema=t.schema)))
+    log(json.dumps({"records": len(jobs), "corrected": len(changed)}))
     return 0
 
 
@@ -144,8 +190,9 @@ def cmd_regeocode(args):
     if "confidence" not in t.schema.names:
         t.add_columns({"confidence": "'unknown'"})
     existing = {r["place_key"]: r for r in t.search().where("place_key IS NOT NULL").limit(100000).to_list()}
-    hs = G.home_state(db)
-    log(f"home state from the corpus: {hs or 'none (not enough stated states)'}")
+    area = G.operating_area(db)
+    log(f"operating area from the corpus: {json.dumps(area) if area else 'none (not enough stated-state places yet)'}")
+    regions_by_key = {k: sorted({x for x in g["region"].tolist() if x}) for k, g in jobs.groupby("place_key")}
     keys = jobs.drop_duplicates("place_key")
     n_done = n_skip = 0
     for _, j in keys.iterrows():
@@ -153,10 +200,11 @@ def cmd_regeocode(args):
         if cur and cur.get("source") == "manual":
             n_skip += 1
             continue
-        if cur and not args.refresh and cur.get("source", "").startswith(G.GEOCODER_VERSION) and cur.get("confidence") == "high":
+        if cur and not args.refresh and cur.get("source", "").startswith(G.GEOCODER_VERSION) \
+                and cur.get("confidence") in ("high", "medium"):
             n_skip += 1
             continue
-        row = G.geocode_key(j["place_name"], j["region"], j["state"], hs)
+        row = G.geocode_key(j["place_name"], j["region"], j["state"], area, regions_by_key.get(j["place_key"], []))
         if cur:
             row["aliases"], row["known_as"] = cur.get("aliases", "[]"), cur.get("known_as", "")
         (t.merge_insert("place_key").when_matched_update_all().when_not_matched_insert_all()
@@ -164,7 +212,7 @@ def cmd_regeocode(args):
         n_done += 1
         if n_done % 25 == 0:
             log(f"  {n_done} geocoded, {n_skip} skipped")
-    log(json.dumps({"geocoded": n_done, "skipped": n_skip, "home_state": hs}))
+    log(json.dumps({"geocoded": n_done, "skipped": n_skip, "operating_area": area}))
     return 0
 
 
@@ -179,12 +227,12 @@ def cmd_status(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["extract", "export", "regeocode", "status"])
+    ap.add_argument("cmd", choices=["extract", "reground", "regeocode", "export", "status"])
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=6)
     ap.add_argument("--refresh", action="store_true")
     args = ap.parse_args()
-    return {"extract": cmd_extract, "export": cmd_export, "regeocode": cmd_regeocode, "status": cmd_status}[args.cmd](args)
+    return {"extract": cmd_extract, "reground": cmd_reground, "regeocode": cmd_regeocode, "export": cmd_export, "status": cmd_status}[args.cmd](args)
 
 
 if __name__ == "__main__":

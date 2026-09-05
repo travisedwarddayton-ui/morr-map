@@ -152,7 +152,7 @@ class JobState(TypedDict, total=False):
     grounded: bool
     place: dict             # gazetteer row or None
     model: str
-    home_state: str
+    area: dict
     written: bool
 
 
@@ -221,7 +221,24 @@ def ground(state: JobState) -> JobState:
         issues.append("place_quote is empty although a place is named")
     if rec.get("cause_quote") and not _in_text(rec["cause_quote"], tr):
         issues.append("cause_quote is not a verbatim substring of the transcript")
-    return {"issues": issues, "grounded": not issues}
+    # Corrections that do not need a retry: a state the text never names becomes unknown, and a
+    # region that is just the place name again is dropped (it would make the geocoder's constraint
+    # trivially true and let a same-named place in another state through).
+    rec["state"] = state_in_text(rec.get("state", "unknown"), hay)
+    if rec.get("region") and norm(rec["region"]) in norm(rec.get("place_name", "")) or \
+            (rec.get("place_name") and norm(rec.get("place_name", "")) in norm(rec.get("region", "") or "\x00")):
+        rec["region"] = ""
+    return {"issues": issues, "grounded": not issues, "record": rec}
+
+
+def state_in_text(state: str, hay: str) -> str:
+    """Keep a state only when the text names it (full name or the two-letter code as a word)."""
+    if state not in STATE_NAMES:
+        return "unknown"
+    name = STATE_NAMES[state].lower()
+    if name in hay or re.search(r"\b" + state.lower() + r"\b", hay):
+        return state
+    return "unknown"
 
 
 def route_after_ground(state: JobState) -> str:
@@ -237,13 +254,19 @@ BAD_ADDRESSTYPES = {"residential", "house", "building", "mobile_home", "shop", "
                     "commercial", "industrial", "retail", "school", "hotel", "restaurant"}
 
 
-def _nominatim(query: str) -> list[dict]:
+def _nominatim(query: str, area: dict | None = None) -> list[dict]:
     with _geo_lock:                                   # the public API allows one request per second
         wait = 1.1 - (time.time() - _geo_last[0])
         if wait > 0:
             time.sleep(wait)
-        url = NOMINATIM + "?" + urllib.parse.urlencode(
-            {"q": query, "format": "jsonv2", "limit": 5, "countrycodes": "us"})
+        params = {"q": query, "format": "jsonv2", "limit": 5, "countrycodes": "us", "addressdetails": 1}
+        if area:                                      # prefer results inside the operating area
+            import math
+            dlat = area["radius_km"] / 111.0
+            dlon = area["radius_km"] / (111.0 * max(0.2, math.cos(math.radians(area["lat"]))))
+            params["viewbox"] = f"{area['lon'] - dlon},{area['lat'] + dlat},{area['lon'] + dlon},{area['lat'] - dlat}"
+            params["bounded"] = 0
+        url = NOMINATIM + "?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -258,76 +281,116 @@ CATEGORY_RANK = {"leisure": 0, "natural": 0, "boundary": 0, "place": 0, "tourism
                  "water": 0, "waterway": 1, "highway": 1, "railway": 2, "man_made": 1, "aeroway": 2}
 
 
-def choose(cands: list[dict], place_name: str, constraints: list[str]) -> tuple[dict | None, str]:
-    """Pick the candidate for a place name inside a known state or region.
+def _area_ok(c: dict, area: dict | None) -> bool:
+    if not area:
+        return True
+    try:
+        return haversine_km(area["lat"], area["lon"], float(c["lat"]), float(c["lon"])) <= area["radius_km"]
+    except (KeyError, ValueError, TypeError):
+        return False
 
-    high    the candidate's own name is the place name
-    medium  the place name is the head of the candidate's name (Sand Hollow -> Sand Hollow State
-            Park) and the candidate is a park, natural feature, boundary or settlement
-    low     any other partial match
-    With no constraint at all nothing is accepted: a bare name matches the wrong state too
-    easily (Red Cliffs is in Colorado and in California)."""
-    cons = [norm(c) for c in constraints if c]
-    if not cons:
-        return None, "none"
+
+def haversine_km(lat1, lon1, lat2, lon2) -> float:
+    import math
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371.0 * math.asin(math.sqrt(a))
+
+
+def choose(cands: list[dict], place_name: str, state_name: str, region: str,
+           area: dict | None = None) -> tuple[dict | None, str]:
+    """Pick the candidate for a place name under a real constraint.
+
+    A state constraint is met only when the candidate's address.state is that state (so
+    "Texas" never matches Texas County, Missouri). A region constraint is met when the region
+    is one of the candidate's address parts or in its display name, and a region that is the
+    place name itself is ignored. With neither a state nor a region, the operating area derived
+    from the corpus (see operating_area) is the constraint, and nothing is accepted without one.
+
+    high    own name is the place name, state matched, region matched or absent
+    medium  exact name but only the region or the area matched; or the place name heads a
+            park, natural feature or settlement in the right state
+    low     any other partial match in the right state or region"""
     want = norm(place_name)
-    ok = []
+    st = norm(state_name)
+    rg = norm(region) if region and norm(region) not in want and want not in norm(region) else ""
+    if not st and not rg and not area:
+        return None, "none"
+    scored = []
     for c in cands:
         if (c.get("addresstype") or "") in BAD_ADDRESSTYPES:
             continue
         if (c.get("category") or "") in ("shop", "amenity", "office", "building"):
             continue
+        addr = c.get("address") or {}
+        parts = {norm(v) for v in addr.values() if isinstance(v, str)}
         dn = norm(c.get("display_name", ""))
-        if not any(k in dn for k in cons):
+        state_ok = bool(st) and norm(addr.get("state", "")) == st
+        region_ok = bool(rg) and (rg in parts or any(rg in x for x in parts) or rg in dn)
+        area_ok = bool(area) and _area_ok(c, area)
+        if not (state_ok or region_ok or area_ok):
             continue
-        ok.append(c)
-    for c in ok:
-        if norm(c.get("name", "")) == want:
-            return c, "high"
-    partial = []
-    for c in ok:
         head = norm((c.get("display_name") or "").split(",")[0])
-        if head == want:
-            return c, "high"
-        if head.startswith(want) or want in head or head in want:
-            rank = CATEGORY_RANK.get(c.get("category") or "", 2)
-            partial.append((rank, -float(c.get("importance") or 0.0), c, head))
-    if not partial:
+        own = norm(c.get("name", "")) == want or head == want
+        rank = CATEGORY_RANK.get(c.get("category") or "", 2)
+        prefix = head.startswith(want) and rank == 0
+        partial = want in head or head in want
+        if own and state_ok and (region_ok or not rg):
+            conf, score = "high", 0
+        elif own and (state_ok or region_ok or area_ok):
+            conf, score = "medium", 1
+        elif prefix and (state_ok or region_ok or area_ok):
+            conf, score = "medium", 2
+        elif partial:
+            conf, score = "low", 3
+        else:
+            continue
+        scored.append((score, rank, -float(c.get("importance") or 0.0), c, conf))
+    if not scored:
         return None, "none"
-    partial.sort(key=lambda t: (t[0], t[1]))
-    rank, _, c, head = partial[0]
-    return c, ("medium" if rank == 0 and head.startswith(want) else "low")
+    scored.sort(key=lambda t: (t[0], t[1], t[2]))
+    _, _, _, c, conf = scored[0]
+    return c, conf
 
 
-def geocode_key(place_name: str, region: str, state: str, home_state: str = "") -> dict:
-    """One gazetteer row for a place, from Nominatim under a state or region constraint.
-    An unknown state may fall back to the operator's home state (derived from the corpus,
-    see home_state()); such rows are capped at medium confidence and say so in `source`."""
+def geocode_key(place_name: str, region: str, state: str, area: dict | None = None,
+                regions: list[str] | None = None) -> dict:
+    """One gazetteer row for a place. Constraints are tried from strongest to weakest: the stated
+    state with each region the jobs mention, the state alone, each region alone, and finally the
+    corpus-derived operating area (medium at best, and `source` says so). A region that is the
+    place name itself is ignored."""
     key = place_key(place_name, region, state)
     st = STATE_NAMES.get(state or "", "")
-    assumed = False
-    if not st and not region and home_state:
-        st, assumed = STATE_NAMES.get(home_state, ""), True
-    queries = []
-    if region and st:
-        queries.append(f"{place_name}, {region}, {st}")
+    rgs = []
+    for r in [region or ""] + list(regions or []):
+        r = (r or "").strip()
+        if r and norm(r) not in norm(place_name) and norm(place_name) not in norm(r) and r not in rgs:
+            rgs.append(r)
+    order = {"high": 0, "medium": 1, "low": 2, "none": 3}
+    best = (None, "none", "", "")
+    attempts = []                      # (query, state constraint, region constraint, area)
+    for rg in rgs:
+        if st:
+            attempts.append((f"{place_name}, {rg}, {st}", st, rg, None))
     if st:
-        queries.append(f"{place_name}, {st}")
-    if region:
-        queries.append(f"{place_name}, {region}")
-    found, conf, used = None, "none", ""
-    best = (None, "none", "")
-    for qq in queries:
-        cand, c = choose(_nominatim(qq), place_name, [st, region])
+        attempts.append((f"{place_name}, {st}", st, "", None))
+    for rg in rgs:
+        attempts.append((f"{place_name}, {rg}", "", rg, None))
+    if area:
+        attempts.append((place_name, "", "", area))
+    used_area = False
+    for qq, cst, crg, car in attempts:
+        cand, c = choose(_nominatim(qq, car), place_name, cst, crg, car)
+        if car and cand and c == "high":
+            c = "medium"
+        if cand and order[c] < order[best[1]]:
+            best = (cand, c, qq, "area" if car else "text")
         if cand and c == "high":
-            found, conf, used = cand, c, qq
             break
-        if cand and (best[0] is None or (c == "medium" and best[1] == "low")):
-            best = (cand, c, qq)
-    if not found and best[0] is not None:
-        found, conf, used = best
-    if assumed and conf == "high":
-        conf = "medium"
+        if cand and c == "medium" and not car:
+            break
+    found, conf, used, how = best
     return {"place_key": key, "place_name": place_name, "region": region or "",
             "state": state or "unknown", "query": used,
             "lat": float(found["lat"]) if found else 0.0, "lon": float(found["lon"]) if found else 0.0,
@@ -336,26 +399,40 @@ def geocode_key(place_name: str, region: str, state: str, home_state: str = "") 
             "osm_id": str(found.get("osm_id", "")) if found else "",
             "importance": float(found.get("importance", 0.0)) if found else 0.0,
             "geocoded": bool(found),
-            "source": (GEOCODER_VERSION + ("+home_state" if assumed else "")) if found else "none",
+            "source": (GEOCODER_VERSION + ("+operating_area" if how == "area" else "")) if found else "none",
             "aliases": "[]", "known_as": "",
             "geocoded_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "curated_by": "", "confidence": conf}
 
 
-def home_state(db) -> str:
-    """The operator's home state, read from the corpus: the modal stated state among grounded
-    jobs, accepted only when at least 20 jobs state one and the mode holds 60% of them."""
-    if "map_jobs" not in set(db.list_tables().tables):
-        return ""
-    rows = db.open_table("map_jobs").search().where("grounded = true AND state <> 'unknown' AND state <> 'other'") \
-        .limit(100000).select(["state"]).to_list()
-    if len(rows) < 20:
-        return ""
-    counts = {}
-    for r in rows:
-        counts[r["state"]] = counts.get(r["state"], 0) + 1
-    st, n = max(counts.items(), key=lambda kv: kv[1])
-    return st if n / len(rows) >= 0.6 else ""
+def operating_area(db) -> dict | None:
+    """Where the operator works, read from the corpus: the job-weighted centre of the places that
+    were geocoded under a STATED state or region (high or medium), and the radius that holds 90%
+    of those jobs. Needs at least 15 such places; otherwise no area, and unstated places stay
+    unplaced."""
+    names = set(db.list_tables().tables)
+    if "map_places" not in names or "map_jobs" not in names:
+        return None
+    # Only places whose geocode was constrained by something verbatim in the text (a stated state
+    # or a stated region) count; area-derived and low matches never feed back into the area.
+    pl = db.open_table("map_places").search().where("confidence IN ('high', 'medium')") \
+        .limit(100000).select(["place_key", "lat", "lon", "source"]).to_list()
+    pl = [p for p in pl if p["source"] == GEOCODER_VERSION]
+    if len(pl) < 15:
+        return None
+    jobs = db.open_table("map_jobs").search().where("place_key <> ''").limit(100000).select(["place_key"]).to_list()
+    w = {}
+    for j in jobs:
+        w[j["place_key"]] = w.get(j["place_key"], 0) + 1
+    pts = [(p["lat"], p["lon"], w.get(p["place_key"], 0)) for p in pl if w.get(p["place_key"], 0) > 0]
+    if len(pts) < 15:
+        return None
+    tot = sum(n for _, _, n in pts)
+    lat = sum(a * n for a, _, n in pts) / tot
+    lon = sum(b * n for _, b, n in pts) / tot
+    d = sorted([haversine_km(lat, lon, a, b) for a, b, n in pts for _ in range(n)])
+    radius = d[min(len(d) - 1, int(0.9 * len(d)))]
+    return {"lat": lat, "lon": lon, "radius_km": radius, "n_places": len(pts), "n_jobs": tot}
 
 
 def geocode(state: JobState) -> JobState:
@@ -373,7 +450,7 @@ def geocode(state: JobState) -> JobState:
         if hit and (hit[0]["source"].startswith(GEOCODER_VERSION) or hit[0]["source"] == "manual"):
             return {"place": hit[0]}
     row = geocode_key(rec["place_name"], rec.get("region", ""), rec.get("state", "unknown"),
-                      state.get("home_state", ""))
+                      state.get("area"))
     if "map_places" not in names:
         db.create_table("map_places", schema=PLACES_SCHEMA)
     t = db.open_table("map_places")
@@ -490,7 +567,7 @@ def select_jobs(limit: int = 0, refresh: bool = False) -> list[JobState]:
     segs = db.open_table("transcript_segments").to_lance().to_table(
         columns=["video_id", "seg_index", "start_s", "text"]).to_pandas().sort_values(["video_id", "seg_index"])
     by_vid = {v: g[["start_s", "text"]].to_dict("records") for v, g in segs.groupby("video_id", sort=False)}
-    hs = home_state(db)
+    area = operating_area(db)
     todo = []
     for _, v in vids.sort_values("upload_iso", ascending=False).iterrows():
         if done.get(v["video_id"]) == (v["transcript_sha256"], PIPELINE_VERSION):
@@ -498,7 +575,7 @@ def select_jobs(limit: int = 0, refresh: bool = False) -> list[JobState]:
         todo.append({"video_id": v["video_id"], "title": v["title"], "description": v["description"] or "",
                      "upload_iso": v["upload_iso"], "url": v["url"], "transcript": v["transcript"],
                      "transcript_sha256": v["transcript_sha256"], "segments": by_vid.get(v["video_id"], []),
-                     "attempt": 0, "issues": [], "model": LLM_MODEL, "home_state": hs})
+                     "attempt": 0, "issues": [], "model": LLM_MODEL, "area": area})
         if limit and len(todo) >= limit:
             break
     return todo

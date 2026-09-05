@@ -14,12 +14,15 @@
     </div>
     <p class="label" style="margin-top:16px">Open jobs <span id="n-open"></span></p>
     <div id="cards"></div>
-    <details style="margin-top:18px"><summary class="label" style="cursor:pointer">Fix a place on the public map</summary>
+    <details style="margin-top:18px" id="curation"><summary class="label" style="cursor:pointer">Places to confirm on the public map <span id="n-review"></span></summary>
+      <p style="font-size:13px;color:var(--ink-2);margin:8px 0">Pick a place, then click the map where it really is, or merge a misspelling into the right place. Saved places are marked manual and never overwritten by the geocoder.</p>
+      <ul class="list" id="review"></ul>
       <div class="form" style="margin-top:8px">
-        <label class="label">Place key <input type="text" id="pk" placeholder="sand hollow|ut"></label>
-        <div class="row"><label class="label">Lat <input type="text" id="plat"></label><label class="label">Lon <input type="text" id="plon"></label></div>
+        <label class="label">Place key <input type="text" id="pk" placeholder="sand hollow|unknown"></label>
+        <div class="row"><label class="label">Lat <input type="text" id="plat" placeholder="click the map"></label><label class="label">Lon <input type="text" id="plon"></label></div>
         <label class="label">Locals call it <input type="text" id="known"></label>
         <label class="label">Aliases, comma separated <input type="text" id="aliases"></label>
+        <label class="label">Merge into place key (misspelling or the same place) <input type="text" id="merge" placeholder="sand hollow|unknown"></label>
         <button class="quiet" id="curate">Save place</button>
         <div id="curout" style="font-size:13px"></div>
       </div>
@@ -86,14 +89,26 @@
     document.getElementById('mkout').innerHTML = r.ok ? '<div class="ok">Text this:<br><span class="big" style="font-size:14px">' + j.text + '</span></div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
     load();
   });
+  async function loadReview() {
+    const r = await fetch('/api/places/review', { headers: H });
+    if (!r.ok) return;
+    const rows = (await r.json()).places;
+    document.getElementById('n-review').textContent = '(' + rows.length + ')';
+    const ul = document.getElementById('review'); ul.innerHTML = '';
+    rows.slice(0, 60).forEach(p => ul.insertAdjacentHTML('beforeend', `<li><a href="#curation" data-k="${p.place_key.replace(/"/g, '&quot;')}">${p.place_name}${p.region ? ' <span style="color:var(--ink-2)">' + p.region + '</span>' : ''} <span class="chip ${p.geocoded ? 'low' : ''}">${p.geocoded ? p.confidence + ': ' + (p.display_name || '').split(',').slice(0, 2).join(',') : 'unplaced'}</span></a><span class="count">${p.jobs}</span></li>`));
+    ul.querySelectorAll('a[data-k]').forEach(a => a.addEventListener('click', () => { document.getElementById('pk').value = a.dataset.k; const p = rows.find(x => x.place_key === a.dataset.k); if (p && p.geocoded) map.setView([p.lat, p.lon], 11); }));
+  }
+  map.on('click', e => { document.getElementById('plat').value = e.latlng.lat.toFixed(5); document.getElementById('plon').value = e.latlng.lng.toFixed(5); });
   document.getElementById('curate').addEventListener('click', async () => {
     const body = { known_as: document.getElementById('known').value, aliases: document.getElementById('aliases').value.split(',').map(s => s.trim()).filter(Boolean) };
+    if (document.getElementById('merge').value.trim()) body.merged_into = document.getElementById('merge').value.trim();
     if (document.getElementById('plat').value && document.getElementById('plon').value) { body.lat = document.getElementById('plat').value; body.lon = document.getElementById('plon').value; }
     const r = await fetch('/api/places/' + encodeURIComponent(document.getElementById('pk').value), { method: 'POST', headers: H, body: JSON.stringify(body) });
     const j = await r.json();
-    document.getElementById('curout').innerHTML = r.ok ? '<div class="ok">Saved (' + j.source + '). ' + j.note + '</div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
+    document.getElementById('curout').innerHTML = r.ok ? '<div class="ok">Saved (' + j.source + (j.merged_into ? ', merged into ' + j.merged_into : '') + '). ' + j.note + '</div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
+    setTimeout(loadReview, 4000);
   });
-  load(); setInterval(load, 20000);
+  load(); loadReview(); setInterval(load, 20000);
 })();
 </script>
 {% endblock %}

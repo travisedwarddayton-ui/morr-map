@@ -23,18 +23,25 @@ corpus and are marked as such.
 The data on the map is produced by a LangGraph (`pipeline/graph.py`): one recovery-job video
 becomes one job record through extract -> ground -> (retry once) -> geocode -> write. Every
 place, region, vehicle make and quote must be a verbatim substring of the video's own text or the
-record is written ungrounded and never placed. Geocoding (Nominatim, one request per second)
-accepts a candidate only inside a known state or region; confidence is `high` (the candidate's own
-name is the place name), `medium` (the place name heads a park, natural feature or settlement, or
-the state was the corpus-derived home state rather than a stated one) or `low`. Unplaced places
-are listed on the map page, never guessed. The operator can set any place from the dispatch page;
-manual rows are never overwritten by the geocoder.
+record is written ungrounded and never placed. Geocoding (Nominatim, one request per second,
+`addressdetails` on) accepts a candidate only under a real constraint: the address's state field
+equals a state the video text names, or a region the text names appears in the address, or, when
+the text names neither, the candidate lies inside the operating area derived from the corpus (the
+job-weighted centre and 90th-percentile radius of the places that WERE constrained by text; 35
+places, centre in southern Utah, radius about 480 km at first build). Confidence is `high` (own
+name is the place name, state matched), `medium` (exact name under a region or the area, or the
+place name heads a park, natural feature or settlement in the right state; drawn with a hollow
+marker and labelled "matched to ..., confirm on dispatch") or `low` (hidden unless switched on).
+Unplaced places are listed on the map page, never guessed. The dispatch page lists places to
+confirm, most jobs first: pick one, click the map to set it, add the local name and aliases, or
+merge a misspelling into the right place. Manual rows are never overwritten by the geocoder and the
+public map re-exports itself after each save.
 
 ## Layout
 
     pipeline/requirements.py   requirements with evidence -> docs/REQUIREMENTS.md + map_requirements
     pipeline/graph.py          the job-record graph (LangGraph) + geocoder
-    pipeline/run.py            extract | regeocode | export | status
+    pipeline/run.py            extract | reground | regeocode | export | status
     app/main.py                FastAPI service; templates in app/templates, CSS in app/static
     tests/test_requirements.py one test per requirement
     ops/morr-map.service       user systemd unit (enabled; linger is on)

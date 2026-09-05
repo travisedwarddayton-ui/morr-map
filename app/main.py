@@ -69,6 +69,8 @@ PINS_SCHEMA = pa.schema([
 
 app = FastAPI(title="Matt's Off Road Recovery map", docs_url=None, redoc_url=None)
 templates = Jinja2Templates(directory=str(HERE / "templates"))
+# Cloudflare caches static files; version the URL by content so a CSS change is never stale at the edge.
+templates.env.globals["static_v"] = hashlib.sha256((HERE / "static" / "morr.css").read_bytes()).hexdigest()[:10]
 app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
 _lock = threading.Lock()
@@ -180,6 +182,16 @@ def api_map(request: Request):
 def api_places():
     d = load_data()
     return {"places": d.get("places", []), "generated_at": d.get("generated_at")}
+
+
+@app.get("/api/places/review")
+def api_places_review(who: str = Depends(dispatcher)):
+    """Places worth an operator's eye: unplaced, low or medium, most jobs first. Declared before
+    the /api/places/{place_key} route so 'review' is never read as a key."""
+    d = load_data()
+    rows = [p for p in d.get("places", []) if not p["geocoded"] or p["confidence"] != "high"]
+    rows.sort(key=lambda p: -p["jobs"])
+    return {"places": rows[:200]}
 
 
 @app.get("/api/places/{place_key}")
@@ -400,6 +412,15 @@ def curate_place(place_key: str, body: dict, who: str = Depends(dispatcher)):
             row["display_name"] = str(body.get("display_name", row.get("display_name", "")))[:200]
     except (TypeError, ValueError):
         raise HTTPException(422, "lat and lon must be numbers")
+    if "merged_into" in body:
+        target = str(body["merged_into"] or "")
+        if target and target != place_key:
+            if not t.search().where(f"place_key = '{q(target)}'").limit(1).to_list():
+                raise HTTPException(404, "merge target does not exist")
+        if "merged_into" not in t.schema.names:
+            t.add_columns({"merged_into": "''"})
+            row = t.search().where(f"place_key = '{q(place_key)}'").limit(1).to_list()[0]
+        row["merged_into"] = target
     if "known_as" in body:
         row["known_as"] = str(body["known_as"])[:200]
     if "aliases" in body and isinstance(body["aliases"], list):
@@ -407,6 +428,18 @@ def curate_place(place_key: str, body: dict, who: str = Depends(dispatcher)):
     row["curated_by"] = who
     row["geocoded_at"] = now_iso()
     t.merge_insert("place_key").when_matched_update_all().execute(pa.Table.from_pylist([row], schema=t.schema))
+    _export_async()
     return {"place_key": place_key, "source": row["source"], "lat": row["lat"], "lon": row["lon"],
             "known_as": row["known_as"], "aliases": json.loads(row["aliases"] or "[]"),
-            "note": "run pipeline/run.py export to publish the change to the public map"}
+            "merged_into": row.get("merged_into", ""),
+            "note": "the public map is being re-exported now; reload it in a few seconds"}
+
+
+def _export_async():
+    """Re-export data/map.json in the background so a curation shows up without an operator step."""
+    import subprocess
+    subprocess.Popen([str(ROOT / ".venv" / "bin" / "python"), str(ROOT / "pipeline" / "run.py"), "export"],
+                     cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+

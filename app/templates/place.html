@@ -8,8 +8,10 @@
   {% if place.aliases %}<p><span class="label" style="display:inline">also called</span> {% for a in place.aliases %}<span class="chip">{{ a }}</span>{% endfor %}</p>{% endif %}
   {% if place.geocoded and place.confidence == 'high' %}
     <p class="ok">Position: {{ '%.5f'|format(place.lat) }}, {{ '%.5f'|format(place.lon) }} ({{ place.display_name }}; source {{ place.source }}). <a href="https://www.google.com/maps/search/?api=1&query={{ place.lat }},{{ place.lon }}">Open in Google Maps</a></p>
+  {% elif place.geocoded and place.confidence == 'medium' %}
+    <p class="note">Position matched to "{{ place.display_name }}" from the place name{% if 'operating_area' in place.source %} and the channel's operating area{% endif %} (medium confidence): {{ '%.5f'|format(place.lat) }}, {{ '%.5f'|format(place.lon) }}. Shown on the map with a hollow marker until a dispatcher confirms it. <a href="https://www.google.com/maps/search/?api=1&query={{ place.lat }},{{ place.lon }}">Open in Google Maps</a></p>
   {% elif place.geocoded %}
-    <p class="warn">Position still needs confirming: the geocoder matched "{{ place.display_name }}" with low confidence. It is shown on the map only when "needs confirming" places are switched on. A dispatcher can set it from the dispatch page.</p>
+    <p class="warn">Position still needs confirming: the geocoder matched "{{ place.display_name }}" with low confidence. It is shown on the map only when low-confidence matches are switched on. A dispatcher can set it from the dispatch page.</p>
   {% else %}
     <p class="warn">Not on the map yet: the channel names this place but the map service could not find it with confidence, so nothing is guessed. A dispatcher can set its position from the dispatch page.</p>
   {% endif %}

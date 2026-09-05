@@ -20,7 +20,7 @@
         <label>Cause <select id="cause"><option value="">any</option></select></label>
         <label>Year <select id="year"><option value="">any</option></select></label>
       </div>
-      <label><input type="checkbox" id="lowconf"> show places whose position still needs confirming</label>
+      <label><input type="checkbox" id="lowconf"> also show low-confidence matches</label>
     </div>
     <p class="label" style="margin-top:14px">Places by jobs <span id="n-match"></span></p>
     <ul class="list" id="places"></ul>
@@ -69,13 +69,13 @@
     const list = document.getElementById('places'), un = document.getElementById('unplaced');
     list.innerHTML = ''; un.innerHTML = '';
     rows.forEach(([p, n]) => {
-      const placed = p.geocoded && p.lat != null && (p.confidence === 'high' || lowconf);
+      const placed = p.geocoded && p.lat != null && (p.confidence === 'high' || p.confidence === 'medium' || lowconf);
       if (placed) {
         const size = Math.min(54, 22 + Math.sqrt(n) * 5);
-        const icon = L.divIcon({ className: '', html: `<div class="marker-count ${p.confidence === 'high' ? '' : 'low'}" style="width:${size}px;height:${size}px;font-size:${Math.max(12, size / 2.6)}px">${n}</div>`, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+        const icon = L.divIcon({ className: '', html: `<div class="marker-count ${p.confidence === 'high' ? '' : p.confidence}" style="width:${size}px;height:${size}px;font-size:${Math.max(12, size / 2.6)}px">${n}</div>`, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
         const m = L.marker([p.lat, p.lon], { icon, title: p.place_name });
         const surf = Object.entries(p.surfaces || {}).filter(([s]) => s !== 'unknown').sort((a, b) => b[1] - a[1]).map(([s, c]) => `${s} ${c}`).join(', ');
-        m.bindPopup(`<b>${p.place_name}</b>${p.region ? ', ' + p.region : ''}<br><span style="font-family:var(--mono);font-size:12px">${n} jobs${surf ? ' · ' + surf : ''}${p.confidence !== 'high' ? ' · position needs confirming' : ''}</span><br><a href="/p/${encodeURIComponent(p.place_key)}">Open place page</a>`);
+        m.bindPopup(`<b>${p.place_name}</b>${p.region ? ', ' + p.region : ''}<br><span style="font-family:var(--mono);font-size:12px">${n} jobs${surf ? ' · ' + surf : ''}${p.confidence === 'medium' ? ' · matched to ' + (p.display_name || '').split(',').slice(0, 2).join(',') + ', confirm on dispatch' : p.confidence === 'low' ? ' · position needs confirming' : ''}</span><br><a href="/p/${encodeURIComponent(p.place_key)}">Open place page</a>`);
         m.addTo(layer); bounds.push([p.lat, p.lon]);
         list.insertAdjacentHTML('beforeend', `<li><a href="/p/${encodeURIComponent(p.place_key)}">${p.place_name}${p.region ? ' <span style="color:var(--ink-2)">' + p.region + '</span>' : ''}</a><span class="count">${n}</span></li>`);
       } else {

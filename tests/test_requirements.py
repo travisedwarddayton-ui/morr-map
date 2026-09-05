@@ -143,6 +143,10 @@ def test_r07_place_aliases_and_local_names(client, auth):
     r = client.post("/api/places/nope|unknown", json={"known_as": "x"}, headers=auth)
     assert r.status_code in (404,)   # unknown key is refused, never created by accident
     assert client.post("/api/places/any", json={"known_as": "x"}).status_code == 401
+    review = client.get("/api/places/review", headers=auth)
+    assert review.status_code == 200 and all(
+        (not p["geocoded"]) or p["confidence"] != "high" for p in review.json()["places"])
+    assert client.get("/api/places/review").status_code == 401
 
 
 # ---------------------------------------------------------------- intake (R08 R09 R10 R11 R12 R14)

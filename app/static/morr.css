@@ -69,6 +69,7 @@ button.quiet, .btn.quiet { background: transparent; color: var(--ink); border: 1
 .leaflet-popup-tip { background: var(--panel); }
 .leaflet-popup-content a { color: var(--accent-ink); }
 .marker-count { background: var(--banana); color: var(--banana-ink); border-radius: 50%; display: grid; place-items: center; font-family: var(--display); font-weight: 700; border: 2px solid #17140F; box-shadow: 0 0 0 2px rgba(242,194,48,.35); }
+.marker-count.medium { background: #17140F; color: var(--banana); border: 2px solid var(--banana); }
 .marker-count.low { background: #8a6d1f; color: #fff2c9; }
 .pin-card { border: 1px solid var(--rule); border-radius: 4px; padding: 10px 12px; margin-bottom: 10px; background: var(--ground-2); }
 .pin-card h3 { font-family: var(--display); font-size: 20px; margin: 0 0 4px; }
