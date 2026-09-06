@@ -1,21 +1,27 @@
-"""mor.realtimedata.ai: the stuck-vehicle map for Matt's Off Road Recovery.
+"""mor.realtimedata.ai: the rescue link for Matt's Off Road Recovery.
 
-Three surfaces, one service:
-  /            public hotspot map built from the channel archive (R01 R02 R03 R04 R05 R06 R07 R15 R16)
-  /locate/<t>  the caller's page: replaces "send me your location and a picture" (R08 R09 R10 R11 R12 R14)
-  /dispatch    the operator's page: open pins, accuracy, distance, navigation links (R13), place curation (R07)
+The pain point the corpus ranked first: the caller's position and the facts of the job reach
+the operator as a phone description, a hand-dropped pin that is off, or a postal-address form.
+This service replaces the typed text "this is Matt please send me your location and a picture
+of the situation" with a link.
 
-Data: data/map.json (exported by pipeline/run.py export, reloaded when its mtime changes) for the
-archive; LanceDB tables map_intake_tokens and map_pins for live intake, written with merge_insert
-so a retried POST converges. Photos live on disk under data/pins/<token>/.
+  /dispatch          the operator: make a job, one-tap text the link, watch pins land, text the driver
+  /locate/<token>    the caller: the phone's own fix (sent the moment it exists), photos, the facts
+  /                  a plain landing page; no jobs, no people, nothing public
 
-Configuration (environment, read once at startup, fails closed when a secret is missing):
-  MORR_DISPATCH_TOKEN   required; bearer for /dispatch and the dispatcher API
-  MORR_MAP_LAKE         LanceDB directory for the live tables (default: the tenant)
-  MORR_MAP_DATA         path to map.json (default: data/map.json)
+Data: LanceDB tables rescue_jobs and rescue_pins in the matts_off_road_recovery tenant, written
+with merge_insert so a retried send converges. Photos on disk under data/pins/<token>/. A new pin
+is emailed to MORR_NOTIFY_EMAIL through Proton Bridge when that address is configured.
+
+Configuration (environment; secrets never in code):
+  MORR_DISPATCH_TOKEN   required, 16+ chars; bearer for the operator side
+  MORR_BASE_URL         public origin for the links
+  MORR_MAP_LAKE         LanceDB directory (default: the tenant)
   MORR_PINS_DIR         photo directory (default: data/pins)
-  MORR_BASE_URL         public origin, used to build the link texted to callers
-  MORR_BASE_LAT/LON     the yard, for distance on the dispatch page; omitted if unset (never assumed)
+  MORR_BASE_LAT/LON     the yard; distance from base is omitted until set
+  MORR_NOTIFY_EMAIL     where a job card goes when a pin lands; off until set
+  MORR_SMTP_HOST/PORT/USER/PASSWORD_FILE/FROM   Proton Bridge SMTP; only read when NOTIFY_EMAIL is set
+  MORR_CALLBACK_PHONE   the number shown to a caller who has no link; blank until Matt gives it
 """
 from __future__ import annotations
 
@@ -26,78 +32,81 @@ import math
 import os
 import pathlib
 import secrets
+import smtplib
+import ssl
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from typing import Optional
 
 import lancedb
 import pyarrow as pa
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
-DATA_PATH = pathlib.Path(os.environ.get("MORR_MAP_DATA", ROOT / "data" / "map.json"))
 LAKE = pathlib.Path(os.environ.get("MORR_MAP_LAKE", "/mnt/projects/Deathstar-Lakehouse/lance/matts_off_road_recovery"))
 PINS_DIR = pathlib.Path(os.environ.get("MORR_PINS_DIR", ROOT / "data" / "pins"))
 BASE_URL = os.environ.get("MORR_BASE_URL", "http://127.0.0.1:8452").rstrip("/")
 DISPATCH_TOKEN = os.environ.get("MORR_DISPATCH_TOKEN", "")
 BASE_LAT = os.environ.get("MORR_BASE_LAT")
 BASE_LON = os.environ.get("MORR_BASE_LON")
+NOTIFY_EMAIL = os.environ.get("MORR_NOTIFY_EMAIL", "")
+CALLBACK_PHONE = os.environ.get("MORR_CALLBACK_PHONE", "")
+SMTP = {"host": os.environ.get("MORR_SMTP_HOST", "127.0.0.1"), "port": int(os.environ.get("MORR_SMTP_PORT", "1025")),
+        "user": os.environ.get("MORR_SMTP_USER", ""), "password_file": os.environ.get("MORR_SMTP_PASSWORD_FILE", ""),
+        "from": os.environ.get("MORR_SMTP_FROM", "")}
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_PHOTOS = 3
+LAST_KNOWN_AFTER_S = 15 * 60
 
 if not DISPATCH_TOKEN or len(DISPATCH_TOKEN) < 16:
     raise SystemExit("FAIL: MORR_DISPATCH_TOKEN must be set (16+ chars); refusing to start without it")
 
-TOKENS_SCHEMA = pa.schema([
-    ("token", pa.string()), ("job_ref", pa.string()), ("note", pa.string()),
+JOBS_SCHEMA = pa.schema([
+    ("token", pa.string()), ("job_ref", pa.string()), ("caller_phone", pa.string()), ("note", pa.string()),
     ("created_at", pa.string()), ("status", pa.string()),   # open | found | closed
 ])
 PINS_SCHEMA = pa.schema([
     ("pin_id", pa.string()), ("token", pa.string()), ("seq", pa.int64()),
     ("lat", pa.float64()), ("lon", pa.float64()), ("accuracy_m", pa.float64()),
-    ("fixed_at", pa.string()), ("received_at", pa.string()), ("last_known", pa.bool_()),
-    ("fix_source", pa.string()),      # device | described
+    ("fixed_at", pa.string()), ("received_at", pa.string()),
+    ("fix_source", pa.string()),            # device | described | none
     ("described_location", pa.string()),
-    ("vehicle", pa.string()), ("drivetrain", pa.string()), ("stuck_in", pa.string()),
-    ("callback", pa.string()), ("reported_by", pa.string()),   # self | relay
-    ("photo_path", pa.string()), ("user_agent", pa.string()),
+    ("vehicle", pa.string()), ("drivetrain", pa.string()), ("fwd_works", pa.string()),
+    ("stuck_in", pa.string()), ("runs", pa.string()),
+    ("distance_from_pavement", pa.string()), ("road_in", pa.string()),
+    ("people", pa.string()), ("children", pa.string()), ("water", pa.string()), ("exposure", pa.string()),
+    ("stuck_since", pa.string()), ("trailer", pa.string()), ("attended", pa.string()), ("keys", pa.string()),
+    ("tried", pa.string()), ("callback", pa.string()), ("sms_consent", pa.bool_()),
+    ("reported_by", pa.string()),           # self | relay
+    ("photo_paths", pa.string()),           # JSON list
+    ("user_agent", pa.string()),
 ])
+FACT_FIELDS = ("vehicle", "drivetrain", "fwd_works", "stuck_in", "runs", "distance_from_pavement", "road_in",
+               "people", "children", "water", "exposure", "stuck_since", "trailer", "attended", "keys", "tried",
+               "callback", "reported_by")
+FACT_LABELS = {"vehicle": "Vehicle", "drivetrain": "Drive", "fwd_works": "4WD works", "stuck_in": "Stuck in",
+               "runs": "Runs", "distance_from_pavement": "From pavement", "road_in": "Road in",
+               "people": "People", "children": "Children", "water": "Water", "exposure": "Conditions",
+               "stuck_since": "Since", "trailer": "Trailer", "attended": "Staying", "keys": "Keys",
+               "tried": "Tried", "callback": "Callback", "reported_by": "Reported by"}
 
-app = FastAPI(title="Matt's Off Road Recovery map", docs_url=None, redoc_url=None)
+app = FastAPI(title="Matt's Off Road Recovery rescue link", docs_url=None, redoc_url=None)
 templates = Jinja2Templates(directory=str(HERE / "templates"))
-# Cloudflare caches static files; version the URL by content so a CSS change is never stale at the edge.
 templates.env.globals["static_v"] = hashlib.sha256((HERE / "static" / "morr.css").read_bytes()).hexdigest()[:10]
 app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
 _lock = threading.Lock()
-_data = {"mtime": 0.0, "payload": None, "etag": ""}
 _rate: dict[str, list[float]] = {}
 
 
-# ------------------------------------------------------------------ archive data
-
-def load_data() -> dict:
-    try:
-        mtime = DATA_PATH.stat().st_mtime
-    except FileNotFoundError:
-        return {"generated_at": "", "counts": {}, "places": [], "jobs": [], "missing": True}
-    with _lock:
-        if mtime != _data["mtime"]:
-            payload = json.loads(DATA_PATH.read_text())
-            _data.update(mtime=mtime, payload=payload,
-                         etag=hashlib.sha256(f"{mtime}:{len(payload.get('jobs', []))}".encode()).hexdigest()[:16])
-        return _data["payload"]
-
-
-def place_index(data: dict) -> dict:
-    return {p["place_key"]: p for p in data.get("places", [])}
-
-
-# ------------------------------------------------------------------ live tables
+# ------------------------------------------------------------------ storage
 
 def db():
     LAKE.mkdir(parents=True, exist_ok=True)
@@ -119,19 +128,19 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def get_token_row(token: str) -> Optional[dict]:
+def get_job(token: str) -> Optional[dict]:
     if not token or not token.isalnum() or len(token) > 40:
         return None
-    rows = table("map_intake_tokens", TOKENS_SCHEMA).search().where(f"token = '{q(token)}'").limit(1).to_list()
+    rows = table("rescue_jobs", JOBS_SCHEMA).search().where(f"token = '{q(token)}'").limit(1).to_list()
     return rows[0] if rows else None
 
 
 def pins_for(token: str) -> list[dict]:
-    rows = table("map_pins", PINS_SCHEMA).search().where(f"token = '{q(token)}'").limit(10000).to_list()
+    rows = table("rescue_pins", PINS_SCHEMA).search().where(f"token = '{q(token)}'").limit(10000).to_list()
     return sorted(rows, key=lambda r: r["seq"])
 
 
-# ------------------------------------------------------------------ auth + rate limit
+# ------------------------------------------------------------------ auth, limits, geometry
 
 def dispatcher(authorization: str = Header(default=""), qtoken: str = Query(default="", alias="token")) -> str:
     supplied = authorization[7:] if authorization.lower().startswith("bearer ") else qtoken
@@ -152,137 +161,183 @@ def rate_limit(request: Request, key: str, per_minute: int = 30) -> None:
 
 
 def haversine_km(lat1, lon1, lat2, lon2) -> float:
-    r = 6371.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
+    return 2 * 6371.0 * math.asin(math.sqrt(a))
 
 
-# ------------------------------------------------------------------ public map
+def sms_link(phone: str, body: str) -> str:
+    """An sms: URL that opens the phone's messaging app with the text prefilled (iOS and Android
+    both accept the '?&body=' form)."""
+    num = "".join(ch for ch in (phone or "") if ch.isdigit() or ch == "+")
+    return f"sms:{num}?&body={urllib.parse.quote(body)}"
+
+
+def caller_text(link: str) -> str:
+    return ("This is Matt's Off Road Recovery. Please open this link so we can see exactly where you are, "
+            f"and add pictures of the situation: {link}")
+
+
+# ------------------------------------------------------------------ the job card
+
+def job_view(job: dict, pins: list[dict]) -> dict:
+    fixes = [p for p in pins if p["fix_source"] == "device"]
+    latest = fixes[-1] if fixes else None
+    facts, photos, described = {}, [], []
+    for p in pins:                                   # later sends refine earlier ones
+        for k in FACT_FIELDS:
+            v = p.get(k)
+            if v not in (None, ""):
+                facts[k] = v
+        if p.get("sms_consent"):
+            facts["sms_consent"] = True
+        photos += [f"/photo/{x}" for x in json.loads(p.get("photo_paths") or "[]")]
+        if p.get("described_location"):
+            described.append(p["described_location"])
+    out = {"token": job["token"], "job_ref": job["job_ref"], "caller_phone": job["caller_phone"],
+           "note": job["note"], "created_at": job["created_at"], "status": job["status"],
+           "link": f"{BASE_URL}/locate/{job['token']}",
+           "sms_link": sms_link(job["caller_phone"], caller_text(f"{BASE_URL}/locate/{job['token']}")),
+           "n_fixes": len(fixes), "n_sends": len(pins), "latest": None, "described": described,
+           "photos": photos, "facts": facts,
+           "trail": [{"lat": p["lat"], "lon": p["lon"], "accuracy_m": p["accuracy_m"], "fixed_at": p["fixed_at"]}
+                     for p in fixes]}
+    if latest:
+        age_s = None
+        try:
+            age_s = int((datetime.now(timezone.utc) - datetime.fromisoformat(latest["fixed_at"].replace("Z", "+00:00"))).total_seconds())
+        except Exception:
+            pass
+        out["latest"] = {"lat": latest["lat"], "lon": latest["lon"], "accuracy_m": latest["accuracy_m"],
+                         "fixed_at": latest["fixed_at"], "received_at": latest["received_at"], "age_s": age_s,
+                         "last_known": age_s is not None and age_s > LAST_KNOWN_AFTER_S,
+                         "google_maps": f"https://www.google.com/maps/dir/?api=1&destination={latest['lat']},{latest['lon']}",
+                         "apple_maps": f"https://maps.apple.com/?daddr={latest['lat']},{latest['lon']}",
+                         "geo_uri": f"geo:{latest['lat']},{latest['lon']}"}
+        if BASE_LAT and BASE_LON:
+            out["latest"]["distance_from_base_km"] = round(haversine_km(float(BASE_LAT), float(BASE_LON), latest["lat"], latest["lon"]), 1)
+    out["summary"] = driver_summary(out)
+    return out
+
+
+def driver_summary(v: dict) -> str:
+    """One text for the truck: who, what, where, how to get there."""
+    f = v["facts"]
+    parts = [f"MORR job {v['job_ref'] or v['token']}"]
+    if f.get("vehicle"):
+        parts.append(f["vehicle"] + (f" ({f['drivetrain']})" if f.get("drivetrain") else ""))
+    if f.get("fwd_works") == "no":
+        parts.append("4WD not working")
+    for k in ("stuck_in", "runs", "distance_from_pavement", "road_in", "people", "children", "water", "exposure",
+              "stuck_since", "trailer", "attended", "keys", "tried"):
+        if f.get(k):
+            parts.append(f"{FACT_LABELS[k]}: {f[k]}")
+    if v["latest"]:
+        l = v["latest"]
+        age = f", {l['age_s'] // 60} min old" if l.get("age_s") is not None else ""
+        parts.append(f"Pin {l['lat']:.5f},{l['lon']:.5f} ±{int(l['accuracy_m'])} m{age}"
+                     + (" (LAST KNOWN, no newer fix)" if l["last_known"] else ""))
+        parts.append(l["google_maps"])
+    elif v["described"]:
+        parts.append("No phone fix. Described: " + " / ".join(v["described"]))
+    if f.get("callback"):
+        parts.append(f"Callback {f['callback']}")
+    if v["photos"]:
+        parts.append(f"{len(v['photos'])} photo(s) on the dispatch page")
+    return ". ".join(parts)
+
+
+# ------------------------------------------------------------------ email to Matt
+
+def _smtp_password() -> str:
+    pf = SMTP["password_file"]
+    return pathlib.Path(os.path.expanduser(pf)).read_text().strip() if pf else ""
+
+
+def notify(view: dict, photo_files: list[pathlib.Path]) -> None:
+    """Email the job card the moment a pin lands. Runs in a thread; never blocks the caller."""
+    if not NOTIFY_EMAIL:
+        return
+
+    def send():
+        try:
+            print(f"[notify] sending {view['token']} to {NOTIFY_EMAIL} via {SMTP['host']}:{SMTP['port']}", flush=True)
+            msg = EmailMessage()
+            l = view["latest"]
+            where = (f"{l['lat']:.5f},{l['lon']:.5f} ±{int(l['accuracy_m'])} m" if l else "no phone fix yet")
+            msg["Subject"] = f"MORR pin: {view['job_ref'] or view['token']} at {where}"
+            msg["From"] = SMTP["from"] or SMTP["user"]
+            msg["To"] = NOTIFY_EMAIL
+            lines = [view["summary"], "", f"Dispatch page: {BASE_URL}/dispatch", f"Caller link: {view['link']}"]
+            if l:
+                lines += [f"Google Maps: {l['google_maps']}", f"Apple Maps: {l['apple_maps']}"]
+            for d in view["described"]:
+                lines.append(f"Described location: {d}")
+            for k in FACT_FIELDS:
+                if view["facts"].get(k):
+                    lines.append(f"{FACT_LABELS[k]}: {view['facts'][k]}")
+            msg.set_content("\n".join(lines))
+            for pth in photo_files[:MAX_PHOTOS]:
+                blob = pth.read_bytes()
+                msg.add_attachment(blob, maintype="image", subtype="jpeg" if pth.suffix == ".jpg" else "png",
+                                   filename=pth.name)
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with smtplib.SMTP(SMTP["host"], SMTP["port"], timeout=30) as s:
+                s.starttls(context=ctx)
+                if SMTP["user"]:
+                    s.login(SMTP["user"], _smtp_password())
+                s.send_message(msg)
+            print(f"[notify] sent {view['token']}", flush=True)
+        except Exception as e:                        # a mail failure must never lose a pin
+            print(f"[notify] failed: {e!r}", flush=True)
+
+    threading.Thread(target=send, daemon=True).start()
+
+
+# ------------------------------------------------------------------ routes: public
 
 @app.get("/health")
 def health():
-    d = load_data()
-    open_tokens = len(table("map_intake_tokens", TOKENS_SCHEMA).search().where("status = 'open'").limit(10000).to_list())
-    return {"ok": not d.get("missing"), "generated_at": d.get("generated_at"), "counts": d.get("counts"),
-            "open_intakes": open_tokens, "base_url": BASE_URL}
-
-
-@app.get("/api/map.json")
-def api_map(request: Request):
-    d = load_data()
-    etag = _data["etag"]
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304)
-    return JSONResponse(d, headers={"ETag": etag, "Cache-Control": "public, max-age=300"})
-
-
-@app.get("/api/places")
-def api_places():
-    d = load_data()
-    return {"places": d.get("places", []), "generated_at": d.get("generated_at")}
-
-
-@app.get("/api/places/review")
-def api_places_review(who: str = Depends(dispatcher)):
-    """Places worth an operator's eye: unplaced, low or medium, most jobs first. Declared before
-    the /api/places/{place_key} route so 'review' is never read as a key."""
-    d = load_data()
-    rows = [p for p in d.get("places", []) if not p["geocoded"] or p["confidence"] != "high"]
-    rows.sort(key=lambda p: -p["jobs"])
-    return {"places": rows[:200]}
-
-
-@app.get("/api/places/{place_key}")
-def api_place(place_key: str):
-    d = load_data()
-    p = place_index(d).get(place_key)
-    if not p:
-        raise HTTPException(404, "no such place")
-    jobs = [j for j in d.get("jobs", []) if j["place_key"] == place_key]
-    return {"place": p, "jobs": sorted(jobs, key=lambda j: j["upload_iso"], reverse=True)}
-
-
-@app.get("/api/jobs")
-def api_jobs(place: str = "", surface: str = "", vehicle_class: str = "", cause: str = "",
-             year: int = 0, state: str = "", q_: str = Query(default="", alias="q")):
-    d = load_data()
-    out = []
-    for j in d.get("jobs", []):
-        if place and j["place_key"] != place:
-            continue
-        if surface and j["surface"] != surface:
-            continue
-        if vehicle_class and j["vehicle_class"] != vehicle_class:
-            continue
-        if cause and cause not in j["causes"]:
-            continue
-        if year and j["year"] != year:
-            continue
-        if state and j["state"] != state:
-            continue
-        if q_ and q_.lower() not in (j["title"] + " " + j["place_name"] + " " + j["region"]).lower():
-            continue
-        out.append(j)
-    return {"jobs": out, "n": len(out)}
+    open_jobs = len(table("rescue_jobs", JOBS_SCHEMA).search().where("status = 'open'").limit(10000).to_list())
+    return {"ok": True, "open_jobs": open_jobs, "base_url": BASE_URL, "notify": bool(NOTIFY_EMAIL),
+            "base_set": bool(BASE_LAT and BASE_LON)}
 
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    d = load_data()
-    return templates.TemplateResponse(request, "index.html", {"counts": d.get("counts", {}),
-                                                             "generated_at": d.get("generated_at", "")})
-
-
-@app.get("/p/{place_key}", response_class=HTMLResponse)
-def place_page(request: Request, place_key: str):
-    d = load_data()
-    p = place_index(d).get(place_key)
-    if not p:
-        raise HTTPException(404, "no such place")
-    jobs = sorted([j for j in d.get("jobs", []) if j["place_key"] == place_key],
-                  key=lambda j: j["upload_iso"], reverse=True)
-    months = [p["months"].get(str(m), p["months"].get(m, 0)) for m in range(1, 13)]
-    return templates.TemplateResponse(request, "place.html", {"place": p, "jobs": jobs, "months": months})
-
-
-# ------------------------------------------------------------------ intake (caller side)
-
-@app.post("/api/intake")
-def create_intake(body: dict, who: str = Depends(dispatcher)):
-    token = secrets.token_urlsafe(9).replace("-", "a").replace("_", "b")[:12]
-    row = {"token": token, "job_ref": str(body.get("job_ref", ""))[:120], "note": str(body.get("note", ""))[:500],
-           "created_at": now_iso(), "status": "open"}
-    t = table("map_intake_tokens", TOKENS_SCHEMA)
-    t.merge_insert("token").when_not_matched_insert_all().execute(pa.Table.from_pylist([row], schema=TOKENS_SCHEMA))
-    link = f"{BASE_URL}/locate/{token}"
-    return {"token": token, "link": link,
-            "text": f"This is Matt's Off Road Recovery. Please open this link so we can see exactly where you are, "
-                    f"and add a picture of the situation: {link}"}
+    return templates.TemplateResponse(request, "index.html", {"callback_phone": CALLBACK_PHONE})
 
 
 @app.get("/locate/{token}", response_class=HTMLResponse)
 def locate_page(request: Request, token: str):
-    row = get_token_row(token)
-    if not row:
+    job = get_job(token)
+    if not job:
         raise HTTPException(404, "this link is not valid")
-    return templates.TemplateResponse(request, "locate.html", {"token": token, "status": row["status"]})
+    return templates.TemplateResponse(request, "locate.html", {"token": token, "status": job["status"],
+                                                              "callback_phone": CALLBACK_PHONE})
 
 
 @app.post("/api/pins/{token}")
 async def post_pin(request: Request, token: str,
                    lat: str = Form(default=""), lon: str = Form(default=""), accuracy_m: str = Form(default=""),
-                   fixed_at: str = Form(default=""), fix_source: str = Form(default="device"),
-                   described_location: str = Form(default=""), vehicle: str = Form(default=""),
-                   drivetrain: str = Form(default=""), stuck_in: str = Form(default=""),
-                   callback: str = Form(default=""), reported_by: str = Form(default="self"),
-                   photo: UploadFile | None = File(default=None)):
-    rate_limit(request, "pin", 30)
-    row = get_token_row(token)
-    if not row:
+                   fixed_at: str = Form(default=""), described_location: str = Form(default=""),
+                   vehicle: str = Form(default=""), drivetrain: str = Form(default=""), fwd_works: str = Form(default=""),
+                   stuck_in: str = Form(default=""), runs: str = Form(default=""),
+                   distance_from_pavement: str = Form(default=""), road_in: str = Form(default=""),
+                   people: str = Form(default=""), children: str = Form(default=""), water: str = Form(default=""),
+                   exposure: str = Form(default=""), stuck_since: str = Form(default=""), trailer: str = Form(default=""),
+                   attended: str = Form(default=""), keys: str = Form(default=""), tried: str = Form(default=""),
+                   callback: str = Form(default=""), sms_consent: str = Form(default=""),
+                   reported_by: str = Form(default="self"),
+                   photos: list[UploadFile] = File(default=[])):
+    rate_limit(request, "pin", 40)
+    job = get_job(token)
+    if not job:
         raise HTTPException(404, "this link is not valid")
-    if row["status"] == "closed":
+    if job["status"] == "closed":
         raise HTTPException(410, "this job is closed")
     have_fix = bool(lat and lon)
     try:
@@ -292,90 +347,90 @@ async def post_pin(request: Request, token: str,
         raise HTTPException(422, "lat, lon and accuracy_m must be numbers")
     if have_fix and not (-90 <= latf <= 90 and -180 <= lonf <= 180):
         raise HTTPException(422, "coordinates out of range")
-    if not have_fix and not described_location.strip():
-        raise HTTPException(422, "send a fix or describe where you are")
+    facts = {k: (v or "")[:300] for k, v in {
+        "vehicle": vehicle, "drivetrain": drivetrain, "fwd_works": fwd_works, "stuck_in": stuck_in, "runs": runs,
+        "distance_from_pavement": distance_from_pavement, "road_in": road_in, "people": people, "children": children,
+        "water": water, "exposure": exposure, "stuck_since": stuck_since, "trailer": trailer, "attended": attended,
+        "keys": keys, "tried": tried, "callback": callback}.items()}
+    facts["tried"] = (tried or "")[:1000]
+    photos = [ph for ph in photos if ph is not None and ph.filename][:MAX_PHOTOS]
+    if not have_fix and not described_location.strip() and not any(facts.values()) and not photos:
+        raise HTTPException(422, "send a fix, a description, a picture or the facts")
     prev = pins_for(token)
     seq = (prev[-1]["seq"] + 1) if prev else 1
-    pin_id = hashlib.sha256(f"{token}|{fixed_at}|{lat}|{lon}|{described_location}".encode()).hexdigest()[:20]
-    if any(p["pin_id"] == pin_id for p in prev):
-        return {"pin_id": pin_id, "seq": next(p["seq"] for p in prev if p["pin_id"] == pin_id), "duplicate": True}
-    photo_path = ""
-    if photo is not None and photo.filename:
-        blob = await photo.read()
+    digest = hashlib.sha256(json.dumps({"t": token, "f": fixed_at, "lat": lat, "lon": lon, "d": described_location,
+                                        "facts": facts, "n": len(photos)}, sort_keys=True).encode()).hexdigest()[:20]
+    if any(p["pin_id"] == digest for p in prev):
+        return {"pin_id": digest, "seq": next(p["seq"] for p in prev if p["pin_id"] == digest), "duplicate": True}
+    saved, files = [], []
+    for i, ph in enumerate(photos):
+        blob = await ph.read()
         if len(blob) > MAX_PHOTO_BYTES:
-            raise HTTPException(413, "photo too large (8 MB max)")
+            raise HTTPException(413, "a photo is over 8 MB")
         kind = "jpg" if blob[:3] == b"\xff\xd8\xff" else "png" if blob[:8] == b"\x89PNG\r\n\x1a\n" else ""
         if not kind:
-            raise HTTPException(415, "photo must be a JPEG or PNG")
+            raise HTTPException(415, "photos must be JPEG or PNG")
         d = PINS_DIR / token
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{pin_id}.{kind}").write_bytes(blob)
-        photo_path = f"{token}/{pin_id}.{kind}"
-    prow = {"pin_id": pin_id, "token": token, "seq": seq, "lat": latf, "lon": lonf, "accuracy_m": accf,
-            "fixed_at": fixed_at[:40], "received_at": now_iso(), "last_known": False,
-            "fix_source": "device" if have_fix else "described",
-            "described_location": described_location[:1000], "vehicle": vehicle[:120],
-            "drivetrain": drivetrain[:20], "stuck_in": stuck_in[:60], "callback": callback[:60],
-            "reported_by": "relay" if reported_by == "relay" else "self", "photo_path": photo_path,
-            "user_agent": request.headers.get("user-agent", "")[:200]}
-    t = table("map_pins", PINS_SCHEMA)
-    t.merge_insert("pin_id").when_not_matched_insert_all().execute(pa.Table.from_pylist([prow], schema=PINS_SCHEMA))
-    return {"pin_id": pin_id, "seq": seq, "duplicate": False}
+        pth = d / f"{digest}-{i}.{kind}"
+        pth.write_bytes(blob)
+        saved.append(f"{token}/{pth.name}")
+        files.append(pth)
+    row = {"pin_id": digest, "token": token, "seq": seq, "lat": latf, "lon": lonf, "accuracy_m": accf,
+           "fixed_at": fixed_at[:40], "received_at": now_iso(),
+           "fix_source": "device" if have_fix else ("described" if described_location.strip() else "none"),
+           "described_location": described_location[:1000], **facts,
+           "sms_consent": sms_consent.lower() in ("on", "true", "1", "yes"),
+           "reported_by": "relay" if reported_by == "relay" else "self", "photo_paths": json.dumps(saved),
+           "user_agent": request.headers.get("user-agent", "")[:200]}
+    t = table("rescue_pins", PINS_SCHEMA)
+    t.merge_insert("pin_id").when_not_matched_insert_all().execute(pa.Table.from_pylist([row], schema=PINS_SCHEMA))
+    notify(job_view(job, prev + [row]), files)
+    return {"pin_id": digest, "seq": seq, "duplicate": False}
 
 
-# ------------------------------------------------------------------ dispatch (operator side)
+# ------------------------------------------------------------------ routes: operator
 
-def _pin_view(token_row: dict, pins: list[dict]) -> dict:
-    fixes = [p for p in pins if p["fix_source"] == "device"]
-    latest = fixes[-1] if fixes else None
-    described = [p["described_location"] for p in pins if p["described_location"]]
-    photos = [f"/photo/{p['photo_path']}" for p in pins if p["photo_path"]]
-    info = {}
-    for p in pins:
-        for k in ("vehicle", "drivetrain", "stuck_in", "callback", "reported_by"):
-            if p.get(k):
-                info[k] = p[k]
-    out = {"token": token_row["token"], "job_ref": token_row["job_ref"], "note": token_row["note"],
-           "created_at": token_row["created_at"], "status": token_row["status"], "n_fixes": len(fixes),
-           "latest": None, "described": described, "photos": photos, "info": info,
-           "trail": [{"lat": p["lat"], "lon": p["lon"], "accuracy_m": p["accuracy_m"], "fixed_at": p["fixed_at"],
-                      "received_at": p["received_at"]} for p in fixes]}
-    if latest:
-        age_s = None
-        try:
-            age_s = int((datetime.now(timezone.utc) - datetime.fromisoformat(latest["fixed_at"].replace("Z", "+00:00"))).total_seconds())
-        except Exception:
-            pass
-        out["latest"] = {"lat": latest["lat"], "lon": latest["lon"], "accuracy_m": latest["accuracy_m"],
-                         "fixed_at": latest["fixed_at"], "received_at": latest["received_at"], "age_s": age_s,
-                         "last_known": age_s is not None and age_s > 900,
-                         "google_maps": f"https://www.google.com/maps/dir/?api=1&destination={latest['lat']},{latest['lon']}",
-                         "apple_maps": f"https://maps.apple.com/?daddr={latest['lat']},{latest['lon']}",
-                         "geo_uri": f"geo:{latest['lat']},{latest['lon']}"}
-        if BASE_LAT and BASE_LON:
-            out["latest"]["distance_from_base_km"] = round(haversine_km(float(BASE_LAT), float(BASE_LON), latest["lat"], latest["lon"]), 1)
-    return out
+@app.post("/api/jobs")
+def create_job(body: dict, who: str = Depends(dispatcher)):
+    token = secrets.token_urlsafe(9).replace("-", "a").replace("_", "b")[:12]
+    row = {"token": token, "job_ref": str(body.get("job_ref", ""))[:120],
+           "caller_phone": str(body.get("caller_phone", ""))[:40], "note": str(body.get("note", ""))[:500],
+           "created_at": now_iso(), "status": "open"}
+    t = table("rescue_jobs", JOBS_SCHEMA)
+    t.merge_insert("token").when_not_matched_insert_all().execute(pa.Table.from_pylist([row], schema=JOBS_SCHEMA))
+    link = f"{BASE_URL}/locate/{token}"
+    text = caller_text(link)
+    return {"token": token, "link": link, "text": text, "sms_link": sms_link(row["caller_phone"], text)}
 
 
-@app.get("/api/pins")
-def api_pins(status: str = "open", who: str = Depends(dispatcher)):
-    t = table("map_intake_tokens", TOKENS_SCHEMA)
+@app.get("/api/jobs")
+def list_jobs(status: str = "open", who: str = Depends(dispatcher)):
+    t = table("rescue_jobs", JOBS_SCHEMA)
     rows = t.search().where(f"status = '{q(status)}'" if status != "all" else "token IS NOT NULL").limit(10000).to_list()
-    return {"intakes": [_pin_view(r, pins_for(r["token"])) for r in sorted(rows, key=lambda r: r["created_at"], reverse=True)],
+    return {"jobs": [job_view(r, pins_for(r["token"])) for r in sorted(rows, key=lambda r: r["created_at"], reverse=True)],
             "base": {"lat": float(BASE_LAT), "lon": float(BASE_LON)} if BASE_LAT and BASE_LON else None}
 
 
-@app.post("/api/pins/{token}/status")
+@app.get("/api/jobs/{token}/summary", response_class=PlainTextResponse)
+def job_summary(token: str, who: str = Depends(dispatcher)):
+    job = get_job(token)
+    if not job:
+        raise HTTPException(404, "no such job")
+    return job_view(job, pins_for(token))["summary"]
+
+
+@app.post("/api/jobs/{token}/status")
 def set_status(token: str, body: dict, who: str = Depends(dispatcher)):
-    row = get_token_row(token)
-    if not row:
-        raise HTTPException(404, "no such intake")
+    job = get_job(token)
+    if not job:
+        raise HTTPException(404, "no such job")
     status = body.get("status", "")
     if status not in ("open", "found", "closed"):
         raise HTTPException(422, "status must be open, found or closed")
-    row = {**row, "status": status}
-    t = table("map_intake_tokens", TOKENS_SCHEMA)
-    t.merge_insert("token").when_matched_update_all().execute(pa.Table.from_pylist([row], schema=TOKENS_SCHEMA))
+    row = {**job, "status": status}
+    t = table("rescue_jobs", JOBS_SCHEMA)
+    t.merge_insert("token").when_matched_update_all().execute(pa.Table.from_pylist([row], schema=JOBS_SCHEMA))
     return {"token": token, "status": status}
 
 
@@ -391,55 +446,4 @@ def photo(token: str, name: str, who: str = Depends(dispatcher)):
 
 @app.get("/dispatch", response_class=HTMLResponse)
 def dispatch_page(request: Request, who: str = Depends(dispatcher)):
-    return templates.TemplateResponse(request, "dispatch.html", {"base_url": BASE_URL})
-
-
-@app.post("/api/places/{place_key}")
-def curate_place(place_key: str, body: dict, who: str = Depends(dispatcher)):
-    """Operator sets or corrects a place: coordinates, the local name, aliases. Source becomes manual."""
-    d = db()
-    if "map_places" not in set(d.list_tables().tables):
-        raise HTTPException(404, "no gazetteer yet")
-    t = d.open_table("map_places")
-    rows = t.search().where(f"place_key = '{q(place_key)}'").limit(1).to_list()
-    if not rows:
-        raise HTTPException(404, "no such place")
-    row = rows[0]
-    try:
-        if "lat" in body and "lon" in body:
-            row["lat"], row["lon"] = float(body["lat"]), float(body["lon"])
-            row["geocoded"], row["confidence"], row["source"] = True, "high", "manual"
-            row["display_name"] = str(body.get("display_name", row.get("display_name", "")))[:200]
-    except (TypeError, ValueError):
-        raise HTTPException(422, "lat and lon must be numbers")
-    if "merged_into" in body:
-        target = str(body["merged_into"] or "")
-        if target and target != place_key:
-            if not t.search().where(f"place_key = '{q(target)}'").limit(1).to_list():
-                raise HTTPException(404, "merge target does not exist")
-        if "merged_into" not in t.schema.names:
-            t.add_columns({"merged_into": "''"})
-            row = t.search().where(f"place_key = '{q(place_key)}'").limit(1).to_list()[0]
-        row["merged_into"] = target
-    if "known_as" in body:
-        row["known_as"] = str(body["known_as"])[:200]
-    if "aliases" in body and isinstance(body["aliases"], list):
-        row["aliases"] = json.dumps([str(a)[:80] for a in body["aliases"]][:20])
-    row["curated_by"] = who
-    row["geocoded_at"] = now_iso()
-    t.merge_insert("place_key").when_matched_update_all().execute(pa.Table.from_pylist([row], schema=t.schema))
-    _export_async()
-    return {"place_key": place_key, "source": row["source"], "lat": row["lat"], "lon": row["lon"],
-            "known_as": row["known_as"], "aliases": json.loads(row["aliases"] or "[]"),
-            "merged_into": row.get("merged_into", ""),
-            "note": "the public map is being re-exported now; reload it in a few seconds"}
-
-
-def _export_async():
-    """Re-export data/map.json in the background so a curation shows up without an operator step."""
-    import subprocess
-    subprocess.Popen([str(ROOT / ".venv" / "bin" / "python"), str(ROOT / "pipeline" / "run.py"), "export"],
-                     cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-
+    return templates.TemplateResponse(request, "dispatch.html", {"base_url": BASE_URL, "notify": bool(NOTIFY_EMAIL)})

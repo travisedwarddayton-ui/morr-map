@@ -1,114 +1,99 @@
 {% extends "base.html" %}
-{% block title %}Dispatch · Matt's Off Road Recovery map{% endblock %}
-{% block nav %}<a href="/">Map</a><a href="/dispatch">Dispatch</a>{% endblock %}
+{% block title %}Dispatch · Matt's Off Road Recovery{% endblock %}
+{% block head %}<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">{% endblock %}
+{% block nav %}<a href="/dispatch">Dispatch</a>{% endblock %}
 {% block body %}
 <div class="layout">
   <aside class="side">
     <h1>Dispatch</h1>
-    <p style="color:var(--ink-2);margin:0 0 10px">Make a link, text it to the caller, and watch their pin arrive with its accuracy and picture. Then open it in navigation.</p>
     <div class="form">
-      <label class="label">New job reference <input type="text" id="job_ref" placeholder="Caller name or ticket"></label>
-      <label class="label">Note <input type="text" id="note" placeholder="What they said on the phone"></label>
-      <button id="mk">Make a link to text</button>
+      <p class="label" style="margin:0">New job</p>
+      <div class="row">
+        <label class="label">Caller <input type="text" id="job_ref" placeholder="Name"></label>
+        <label class="label">Caller's phone <input type="tel" id="caller_phone" placeholder="+1 435 555 0100"></label>
+      </div>
+      <label class="label">What they said <input type="text" id="note" placeholder="Jeep in the sand past the beach"></label>
+      <button id="mk">Make the link</button>
       <div id="mkout"></div>
     </div>
-    <p class="label" style="margin-top:16px">Open jobs <span id="n-open"></span></p>
+    <p class="label" style="margin-top:16px">Jobs <span id="n-open"></span> <label style="text-transform:none;letter-spacing:0;margin-left:8px"><input type="checkbox" id="showclosed"> show closed</label></p>
     <div id="cards"></div>
-    <details style="margin-top:18px" id="curation"><summary class="label" style="cursor:pointer">Places to confirm on the public map <span id="n-review"></span></summary>
-      <p style="font-size:13px;color:var(--ink-2);margin:8px 0">Pick a place, then click the map where it really is, or merge a misspelling into the right place. Saved places are marked manual and never overwritten by the geocoder.</p>
-      <ul class="list" id="review"></ul>
-      <div class="form" style="margin-top:8px">
-        <label class="label">Place key <input type="text" id="pk" placeholder="sand hollow|unknown"></label>
-        <div class="row"><label class="label">Lat <input type="text" id="plat" placeholder="click the map"></label><label class="label">Lon <input type="text" id="plon"></label></div>
-        <label class="label">Locals call it <input type="text" id="known"></label>
-        <label class="label">Aliases, comma separated <input type="text" id="aliases"></label>
-        <label class="label">Merge into place key (misspelling or the same place) <input type="text" id="merge" placeholder="sand hollow|unknown"></label>
-        <button class="quiet" id="curate">Save place</button>
-        <div id="curout" style="font-size:13px"></div>
-      </div>
-    </details>
+    <p style="font-size:12px;color:var(--ink-2);margin-top:14px">{% if notify %}Every pin is also emailed to the configured address.{% else %}Email on new pins is off until MORR_NOTIFY_EMAIL is set.{% endif %}</p>
   </aside>
   <div id="map"></div>
 </div>
 {% endblock %}
 {% block scripts %}
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script>
 (function () {
   const params = new URLSearchParams(location.search);
   const token = params.get('token') || sessionStorage.getItem('morr_dispatch') || '';
   if (params.get('token')) { sessionStorage.setItem('morr_dispatch', token); history.replaceState({}, '', '/dispatch'); }
   const H = { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' };
-  const map = L.map('map');
+  const map = L.map('map').setView([39.8, -98.6], 4);   // the contiguous US until a pin or the base gives a better view
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
   const layer = L.layerGroup().addTo(map);
-  let base = null;
-
-  function fmtAge(s) { if (s == null) return ''; if (s < 90) return s + ' s ago'; if (s < 5400) return Math.round(s / 60) + ' min ago'; return (s / 3600).toFixed(1) + ' h ago'; }
+  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const fmtAge = s => s == null ? '' : s < 90 ? s + ' s ago' : s < 5400 ? Math.round(s / 60) + ' min ago' : (s / 3600).toFixed(1) + ' h ago';
+  const LABELS = { vehicle: 'Vehicle', drivetrain: 'Drive', fwd_works: '4WD works', stuck_in: 'Stuck in', runs: 'Runs', distance_from_pavement: 'From pavement', road_in: 'Road in', people: 'People', children: 'Children/elderly', water: 'Water', exposure: 'Conditions', stuck_since: 'Since', trailer: 'Trailer', attended: 'Staying', keys: 'Keys', tried: 'Tried', callback: 'Callback', reported_by: 'Reported by', sms_consent: 'Texts OK' };
+  const smsTo = (phone, body) => 'sms:' + String(phone || '').replace(/[^\d+]/g, '') + '?&body=' + encodeURIComponent(body);
 
   async function load() {
-    const r = await fetch('/api/pins?status=all', { headers: H });
-    if (r.status === 401) { document.getElementById('cards').innerHTML = '<p class="warn">Dispatcher token missing or wrong. Open this page with ?token=… once.</p>'; return; }
-    const d = await r.json(); base = d.base;
+    const showClosed = document.getElementById('showclosed').checked;
+    const r = await fetch('/api/jobs?status=' + (showClosed ? 'all' : 'open'), { headers: H });
+    if (r.status === 401) { document.getElementById('cards').innerHTML = '<p class="warn">Dispatcher token missing or wrong. Open this page once as /dispatch?token=…</p>'; return; }
+    const d = await r.json();
     layer.clearLayers(); const bounds = [];
-    if (base) { L.circleMarker([base.lat, base.lon], { radius: 6, color: '#EAE2D3' }).bindPopup('Base').addTo(layer); bounds.push([base.lat, base.lon]); }
+    if (d.base) { L.circleMarker([d.base.lat, d.base.lon], { radius: 6, color: '#EAE2D3' }).bindPopup('Base').addTo(layer); bounds.push([d.base.lat, d.base.lon]); }
     const cards = document.getElementById('cards'); cards.innerHTML = '';
-    const open = d.intakes.filter(i => i.status !== 'closed');
-    document.getElementById('n-open').textContent = '(' + open.length + ')';
-    d.intakes.forEach(i => {
-      const l = i.latest;
-      if (l && i.status !== 'closed') {
-        const col = i.status === 'found' ? '#6ac47a' : '#F2C230';
+    document.getElementById('n-open').textContent = '(' + d.jobs.filter(j => j.status !== 'closed').length + ' open)';
+    d.jobs.forEach(j => {
+      const l = j.latest, col = j.status === 'found' ? '#6ac47a' : j.status === 'closed' ? '#777' : '#F2C230';
+      if (l && j.status !== 'closed') {
         L.circle([l.lat, l.lon], { radius: Math.max(l.accuracy_m, 5), color: col, fillColor: col, fillOpacity: .12, weight: 1 }).addTo(layer);
-        i.trail.forEach(t => L.circleMarker([t.lat, t.lon], { radius: 3, color: col, fillOpacity: .6, weight: 1 }).addTo(layer));
-        L.circleMarker([l.lat, l.lon], { radius: 8, color: col, fillColor: col, fillOpacity: .9 }).bindPopup('<b>' + (i.job_ref || i.token) + '</b><br>±' + Math.round(l.accuracy_m) + ' m · ' + fmtAge(l.age_s) + '<br><a href="' + l.google_maps + '">Google Maps</a> · <a href="' + l.apple_maps + '">Apple Maps</a>').addTo(layer);
+        j.trail.forEach(t => L.circleMarker([t.lat, t.lon], { radius: 3, color: col, fillOpacity: .6, weight: 1 }).addTo(layer));
+        L.circleMarker([l.lat, l.lon], { radius: 8, color: col, fillColor: col, fillOpacity: .9 }).bindPopup('<b>' + esc(j.job_ref || j.token) + '</b><br>±' + Math.round(l.accuracy_m) + ' m · ' + fmtAge(l.age_s) + '<br><a href="' + l.google_maps + '">Google Maps</a> · <a href="' + l.apple_maps + '">Apple Maps</a>').addTo(layer);
         bounds.push([l.lat, l.lon]);
       }
-      const info = i.info || {};
-      cards.insertAdjacentHTML('beforeend', `<div class="pin-card">
-        <h3>${i.job_ref || i.token} <span class="chip">${i.status}</span></h3>
-        <div class="m">${i.note || ''}</div>
+      const facts = Object.entries(j.facts || {}).filter(([k]) => LABELS[k]).map(([k, v]) => '<b>' + LABELS[k] + '</b> ' + esc(v === true ? 'yes' : v)).join(' · ');
+      cards.insertAdjacentHTML('beforeend', `<div class="pin-card" id="card-${j.token}">
+        <h3>${esc(j.job_ref || j.token)} <span class="chip">${j.status}</span> <span class="m">${esc(j.caller_phone)}</span></h3>
+        <div class="m">${esc(j.note)}</div>
+        <div style="margin:6px 0"><a class="btn quiet" href="${j.sms_link}">Text the link to the caller</a> <button class="quiet" data-copy="${esc(j.link)}">Copy link</button></div>
         ${l ? `<div class="big" style="font-size:16px">${l.lat.toFixed(5)}, ${l.lon.toFixed(5)}</div>
-          <div class="m">±${Math.round(l.accuracy_m)} m · fixed ${fmtAge(l.age_s)}${l.last_known ? ' · <b style="color:#e0604d">last known, no newer fix</b>' : ''}${l.distance_from_base_km != null ? ' · ' + l.distance_from_base_km + ' km from base' : ''} · ${i.n_fixes} fixes</div>
-          <div style="margin:6px 0"><a class="btn" href="${l.google_maps}">Navigate (Google)</a> <a class="btn quiet" href="${l.apple_maps}">Apple Maps</a> <a class="btn quiet" href="${l.geo_uri}">geo:</a></div>`
-          : `<div class="warn">No device position yet.${i.described.length ? '' : ' Text them the link again or ask for the coordinates by voice.'}</div>`}
-        ${i.described.length ? '<div class="m">Described: ' + i.described.map(s => '"' + s.replace(/</g, '&lt;') + '"').join(' · ') + '</div>' : ''}
-        <div class="m">${['vehicle', 'drivetrain', 'stuck_in', 'callback', 'reported_by'].filter(k => info[k]).map(k => k.replace('_', ' ') + ': ' + String(info[k]).replace(/</g, '&lt;')).join(' · ')}</div>
-        ${i.photos.map(p => `<a href="${p}?token=${encodeURIComponent(token)}"><img src="${p}?token=${encodeURIComponent(token)}" alt="photo from the caller" loading="lazy"></a>`).join('')}
-        <div style="margin-top:8px"><button class="quiet" data-t="${i.token}" data-s="found">Found them</button> <button class="quiet" data-t="${i.token}" data-s="closed">Close</button> <button class="quiet" data-t="${i.token}" data-s="open">Reopen</button> <span class="m">link: ${location.origin}/locate/${i.token}</span></div>
+          <div class="m">±${Math.round(l.accuracy_m)} m · fixed ${fmtAge(l.age_s)}${l.last_known ? ' · <b style="color:#e0604d">LAST KNOWN, no newer fix</b>' : ''}${l.distance_from_base_km != null ? ' · ' + l.distance_from_base_km + ' km from base' : ''} · ${j.n_fixes} fixes, ${j.n_sends} sends</div>
+          <div style="margin:6px 0"><a class="btn" href="${l.google_maps}">Navigate (Google)</a> <a class="btn quiet" href="${l.apple_maps}">Apple Maps</a></div>`
+          : `<div class="warn">No phone position yet.${j.described.length ? '' : ' Text the link again or ask for the coordinates by voice.'}</div>`}
+        ${j.described.length ? '<div class="m"><b>In their words:</b> ' + j.described.map(esc).join(' · ') + '</div>' : ''}
+        ${facts ? '<div class="m" style="margin-top:4px">' + facts + '</div>' : ''}
+        ${j.photos.map(p => `<a href="${p}?token=${encodeURIComponent(token)}"><img src="${p}?token=${encodeURIComponent(token)}" alt="picture from the caller" loading="lazy" style="max-width:32%;margin-right:2%"></a>`).join('')}
+        <div class="form" style="margin-top:8px">
+          <div class="row"><label class="label">Driver's phone <input type="tel" id="drv-${j.token}" placeholder="+1 435 555 0100"></label><div style="display:flex;align-items:end;gap:6px"><a class="btn" id="txt-${j.token}" href="${smsTo('', j.summary)}">Text the driver</a><button class="quiet" data-copy="${esc(j.summary)}">Copy</button></div></div>
+          <div class="m" style="white-space:pre-wrap">${esc(j.summary)}</div>
+        </div>
+        <div style="margin-top:8px"><button class="quiet" data-t="${j.token}" data-s="found">Found them</button> <button class="quiet" data-t="${j.token}" data-s="closed">Close</button> ${j.status !== 'open' ? `<button class="quiet" data-t="${j.token}" data-s="open">Reopen</button>` : ''}</div>
       </div>`);
+      const drv = document.getElementById('drv-' + j.token), txt = document.getElementById('txt-' + j.token);
+      drv.value = sessionStorage.getItem('morr_driver') || '';
+      const upd = () => { txt.href = smsTo(drv.value, j.summary); sessionStorage.setItem('morr_driver', drv.value); };
+      drv.addEventListener('input', upd); upd();
     });
     cards.querySelectorAll('button[data-t]').forEach(b => b.addEventListener('click', async () => {
-      await fetch('/api/pins/' + b.dataset.t + '/status', { method: 'POST', headers: H, body: JSON.stringify({ status: b.dataset.s }) }); load();
+      await fetch('/api/jobs/' + b.dataset.t + '/status', { method: 'POST', headers: H, body: JSON.stringify({ status: b.dataset.s }) }); load();
     }));
+    cards.querySelectorAll('button[data-copy]').forEach(b => b.addEventListener('click', () => { navigator.clipboard.writeText(b.dataset.copy); b.textContent = 'Copied'; setTimeout(() => b.textContent = b.dataset.copy.length > 60 ? 'Copy' : 'Copy link', 1500); }));
     if (bounds.length) map.fitBounds(bounds, { padding: [40, 40], maxZoom: 13 });
-    else { const pr = await fetch('/api/places'); const g = ((await pr.json()).places || []).filter(p => p.geocoded && p.lat != null); if (g.length) map.setView([g.reduce((a, p) => a + p.lat, 0) / g.length, g.reduce((a, p) => a + p.lon, 0) / g.length], 6); else map.setView([0, 0], 2); }
   }
   document.getElementById('mk').addEventListener('click', async () => {
-    const r = await fetch('/api/intake', { method: 'POST', headers: H, body: JSON.stringify({ job_ref: document.getElementById('job_ref').value, note: document.getElementById('note').value }) });
+    const r = await fetch('/api/jobs', { method: 'POST', headers: H, body: JSON.stringify({ job_ref: document.getElementById('job_ref').value, caller_phone: document.getElementById('caller_phone').value, note: document.getElementById('note').value }) });
     const j = await r.json();
-    document.getElementById('mkout').innerHTML = r.ok ? '<div class="ok">Text this:<br><span class="big" style="font-size:14px">' + j.text + '</span></div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
+    document.getElementById('mkout').innerHTML = r.ok ? '<div class="ok"><a class="btn" href="' + j.sms_link + '">Text it to ' + esc(document.getElementById('caller_phone').value || 'the caller') + '</a> <button class="quiet" id="cp">Copy the text</button><div class="m" style="margin-top:6px">' + esc(j.text) + '</div></div>' : '<div class="warn">' + esc(j.detail || 'failed') + '</div>';
+    if (r.ok) document.getElementById('cp').addEventListener('click', () => navigator.clipboard.writeText(j.text));
     load();
   });
-  async function loadReview() {
-    const r = await fetch('/api/places/review', { headers: H });
-    if (!r.ok) return;
-    const rows = (await r.json()).places;
-    document.getElementById('n-review').textContent = '(' + rows.length + ')';
-    const ul = document.getElementById('review'); ul.innerHTML = '';
-    rows.slice(0, 60).forEach(p => ul.insertAdjacentHTML('beforeend', `<li><a href="#curation" data-k="${p.place_key.replace(/"/g, '&quot;')}">${p.place_name}${p.region ? ' <span style="color:var(--ink-2)">' + p.region + '</span>' : ''} <span class="chip ${p.geocoded ? 'low' : ''}">${p.geocoded ? p.confidence + ': ' + (p.display_name || '').split(',').slice(0, 2).join(',') : 'unplaced'}</span></a><span class="count">${p.jobs}</span></li>`));
-    ul.querySelectorAll('a[data-k]').forEach(a => a.addEventListener('click', () => { document.getElementById('pk').value = a.dataset.k; const p = rows.find(x => x.place_key === a.dataset.k); if (p && p.geocoded) map.setView([p.lat, p.lon], 11); }));
-  }
-  map.on('click', e => { document.getElementById('plat').value = e.latlng.lat.toFixed(5); document.getElementById('plon').value = e.latlng.lng.toFixed(5); });
-  document.getElementById('curate').addEventListener('click', async () => {
-    const body = { known_as: document.getElementById('known').value, aliases: document.getElementById('aliases').value.split(',').map(s => s.trim()).filter(Boolean) };
-    if (document.getElementById('merge').value.trim()) body.merged_into = document.getElementById('merge').value.trim();
-    if (document.getElementById('plat').value && document.getElementById('plon').value) { body.lat = document.getElementById('plat').value; body.lon = document.getElementById('plon').value; }
-    const r = await fetch('/api/places/' + encodeURIComponent(document.getElementById('pk').value), { method: 'POST', headers: H, body: JSON.stringify(body) });
-    const j = await r.json();
-    document.getElementById('curout').innerHTML = r.ok ? '<div class="ok">Saved (' + j.source + (j.merged_into ? ', merged into ' + j.merged_into : '') + '). ' + j.note + '</div>' : '<div class="warn">' + (j.detail || 'failed') + '</div>';
-    setTimeout(loadReview, 4000);
-  });
-  load(); loadReview(); setInterval(load, 20000);
+  document.getElementById('showclosed').addEventListener('change', load);
+  load(); setInterval(load, 15000);
 })();
 </script>
 {% endblock %}

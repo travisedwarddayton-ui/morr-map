@@ -1,82 +1,88 @@
-# morr-map: the stuck-vehicle map for Matt's Off Road Recovery
+# morr-map: the rescue link for Matt's Off Road Recovery
 
-Live at **https://mor.realtimedata.ai** (origin `127.0.0.1:8452` on deathstar, published
-through the persistent `apostles` Cloudflare named tunnel).
+Live at **https://mor.realtimedata.ai** (origin `127.0.0.1:8452` on deathstar, published through
+the persistent `apostles` Cloudflare named tunnel).
 
-Three surfaces in one service:
+## The pain point it solves
+
+The research over the channel's 860 recovery-job videos ranked one information gap first: the
+caller's position. In 60% of jobs the operator is working out where the vehicle is, and in 24%
+the location given was vague, wrong, or a pin that was off. Today the handoff is a typed text
+("this is Matt please send me your location and a picture of the situation"), a hand-dropped pin,
+or a web form that asks for a postal address of a vehicle in the desert. This service replaces
+that handoff with a link.
 
 | surface | who | what |
 |---|---|---|
-| `/` and `/p/<place>` | public | hotspot map from the channel archive: every place named on the channel, how many recoveries, surface, season, vehicles, causes, and every job linked to the second the place was named |
-| `/locate/<token>` | the caller | replaces the text "please send me your location and a picture of the situation": the phone's own fix with its accuracy radius and time, a photo, vehicle, drivetrain, what it is stuck in, callback, self or relay; coordinates shown to read aloud; a described location when there is no fix |
-| `/dispatch` | the operator (bearer token) | open pins with accuracy circles, the trail of fixes, last-known flag, distance from base, one-tap Google/Apple/geo navigation, photos, status; make a caller link; fix a place on the public map |
+| `/dispatch` | the operator (bearer token) | make a job, one-tap text the link to the caller (`sms:` with the text prefilled), watch the pin land with its accuracy circle and trail, see the pictures and the facts, one-tap navigation, one-tap "text the driver" with a full job summary, status |
+| `/locate/<token>` | the caller | the phone's own fix is sent the moment it exists and kept updating while the page is open; then up to three pictures and the facts the transcripts show Matt asks for; coordinates shown to read aloud; a described location when there is no fix; forwardable to the person with the vehicle |
+| email | Matt | every send lands as a job card (summary, navigation links, facts, pictures attached) at `MORR_NOTIFY_EMAIL` the moment it arrives |
+| `/` | anyone | a plain page; no jobs, no people |
 
 ## Grounding
 
-`docs/REQUIREMENTS.md` lists the 16 requirements the map implements. Each one was
-admitted only with evidence from the `matts_off_road_recovery` lakehouse tenant (quote-verified
-events, titles or transcript matches, with a link to the second), and each names the feature and
-the test that satisfies it. `tests/test_requirements.py` has one test per requirement plus the
-constraints; 18 tests. Four constraints come from the ask and the engineering rules rather than the
-corpus and are marked as such.
+`docs/REQUIREMENTS.md` lists the 16 requirements (P01 to P16), each admitted only with evidence
+from the `matts_off_road_recovery` lakehouse tenant (transcript matches in recovery-job videos,
+every example linked to its second) and, where it applies, Matt's own request page
+morrrescue.com (Utah callers phone; others fill a form with a street address, three pictures, a
+vehicle condition description and an SMS consent box). Each requirement names the field or route
+and the test that satisfies it. `tests/test_requirements.py` has one test per requirement plus the
+constraints; 19 tests. The table `map_requirements` also still holds the superseded R01 to R16 of
+the earlier map build; P supersedes R.
 
-The data on the map is produced by a LangGraph (`pipeline/graph.py`): one recovery-job video
-becomes one job record through extract -> ground -> (retry once) -> geocode -> write. Every
-place, region, vehicle make and quote must be a verbatim substring of the video's own text or the
-record is written ungrounded and never placed. Geocoding (Nominatim, one request per second,
-`addressdetails` on) accepts a candidate only under a real constraint: the address's state field
-equals a state the video text names, or a region the text names appears in the address, or, when
-the text names neither, the candidate lies inside the operating area derived from the corpus (the
-job-weighted centre and 90th-percentile radius of the places that WERE constrained by text; 35
-places, centre in southern Utah, radius about 480 km at first build). Confidence is `high` (own
-name is the place name, state matched), `medium` (exact name under a region or the area, or the
-place name heads a park, natural feature or settlement in the right state; drawn with a hollow
-marker and labelled "matched to ..., confirm on dispatch") or `low` (hidden unless switched on).
-Unplaced places are listed on the map page, never guessed. The dispatch page lists places to
-confirm, most jobs first: pick one, click the map to set it, add the local name and aliases, or
-merge a misspelling into the right place. Manual rows are never overwritten by the geocoder and the
-public map re-exports itself after each save.
+What the caller is asked, and why (evidence counts are job videos out of 860):
+
+| field | why | videos |
+|---|---|---|
+| position, accuracy, time, trail | pins off by hundreds of yards or a mile; descriptions of the wrong place | 93 |
+| pictures, up to three | "sent me some pictures", his form asks for three | 39 |
+| vehicle, drive, does 4WD work | "four-wheel drive is not working", "two wheel drive are you kidding me" | 322 |
+| stuck in (sand, mud, snow, water, rocks, wash, high-centered, rolled, off the edge) | what the job is | 564 |
+| does it run and move | tow versus pull | 167 |
+| distance from pavement, road in | which truck goes | 90 |
+| people, children or elderly, water, heat or cold, since when | urgency | 247 |
+| trailer, staying with it, keys | what to bring, whether anyone is there | 60 |
+| what they tried | digging and spinning change the job | 69 |
+| relay flag | the caller is often not the person with the vehicle | 5 |
+| callback, SMS consent | his form requires both | 46 |
 
 ## Layout
 
-    pipeline/requirements.py   requirements with evidence -> docs/REQUIREMENTS.md + map_requirements
-    pipeline/graph.py          the job-record graph (LangGraph) + geocoder
-    pipeline/run.py            extract | reground | regeocode | export | status
     app/main.py                FastAPI service; templates in app/templates, CSS in app/static
+    pipeline/requirements.py   requirements with evidence -> docs/REQUIREMENTS.md + map_requirements
     tests/test_requirements.py one test per requirement
     ops/morr-map.service       user systemd unit (enabled; linger is on)
     ops/add_subdomain.py       idempotent Cloudflare ingress + DNS for mor.realtimedata.ai
-    ops/refresh.sh             harvest -> (embed) -> extract -> regeocode -> export
 
-Lakehouse tables written (tenant `matts_off_road_recovery`): `map_requirements`, `map_jobs`,
-`map_places`, `map_intake_tokens`, `map_pins`. Photos: `data/pins/<token>/`. Public payload:
-`data/map.json` (reloaded by mtime).
+Lakehouse tables (tenant `matts_off_road_recovery`): `rescue_jobs`, `rescue_pins`,
+`map_requirements`. Photos: `data/pins/<token>/`. The earlier map build's tables `map_jobs` and
+`map_places` remain in the tenant untouched (the lakehouse is a no-drop zone) but nothing reads them.
 
 ## Configuration
 
-`~/.config/morr-map/env` (chmod 600; the dispatcher token is also in Proton Pass as
+`~/.config/morr-map/env` (chmod 600; the dispatcher token is in Proton Pass as
 "morr-map dispatcher token (mor.realtimedata.ai)" and cached in `pass` as `morr-map/dispatch-token`):
 
-    MORR_DISPATCH_TOKEN   required, 16+ chars; the service refuses to start without it
-    MORR_BASE_URL         https://mor.realtimedata.ai
-    MORR_MAP_DATA         data/map.json
-    MORR_PINS_DIR         data/pins
-    MORR_BASE_LAT/LON     the yard; unset until given, so distance is omitted rather than assumed
+    MORR_DISPATCH_TOKEN     required; the service refuses to start without it
+    MORR_BASE_URL           https://mor.realtimedata.ai
+    MORR_PINS_DIR           data/pins
+    MORR_NOTIFY_EMAIL       job cards go here the moment a pin lands (Proton Bridge SMTP on 127.0.0.1:1025)
+    MORR_SMTP_*             host, port, user, password file, from
+    MORR_BASE_LAT/LON       the yard; distance from base is omitted until set
+    MORR_CALLBACK_PHONE     shown to a caller without a link; blank until Matt gives it
 
 ## Run
 
     systemctl --user status morr-map.service
     .venv/bin/python -m pytest -q tests
-    .venv/bin/python pipeline/run.py status
-    ops/refresh.sh [--embed]
 
 Open the dispatch page once as `https://mor.realtimedata.ai/dispatch?token=<token>`; the browser
 keeps it for the session.
 
 ## Security
 
-Public surface exposes only the archive. Intake pages are per-job tokens (12 random characters,
-404 otherwise, 410 when closed). Dispatcher routes and photos require the bearer token (constant-time
-compare). Pin posts are rate limited per IP (Cloudflare's connecting IP), photos are checked by
-magic bytes and capped at 8 MB, and the zone's geo rules (EU, North America, Turkey) apply at the
-edge. The service binds 127.0.0.1; only cloudflared reaches it.
+Caller pages are per-job tokens (12 random characters; 404 otherwise, 410 when closed). The
+operator side and the photos need the bearer token (constant-time compare). Pin posts are rate
+limited per IP, pictures are checked by magic bytes and capped at 8 MB each and three per send,
+every post is idempotent, and the zone's geo rules apply at the edge. The service binds
+127.0.0.1; only cloudflared reaches it.
