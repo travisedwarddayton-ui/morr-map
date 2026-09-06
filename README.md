@@ -9,15 +9,18 @@ The research over the channel's 860 recovery-job videos ranked one information g
 caller's position. In 60% of jobs the operator is working out where the vehicle is, and in 24%
 the location given was vague, wrong, or a pin that was off. Today the handoff is a typed text
 ("this is Matt please send me your location and a picture of the situation"), a hand-dropped pin,
-or a web form that asks for a postal address of a vehicle in the desert. This service replaces
-that handoff with a link.
+or a web form that asks for a postal address of a vehicle in the desert. The site itself is
+the call for help: open it, share the phone's position, add pictures, send.
 
 | surface | who | what |
 |---|---|---|
-| `/dispatch` | the operator (bearer token) | make a job, one-tap text the link to the caller (`sms:` with the text prefilled), watch the pin land with its accuracy circle and trail, see the pictures and the facts, one-tap navigation, one-tap "text the driver" with a full job summary, status |
-| `/locate/<token>` | the caller | the phone's own fix is sent the moment it exists and kept updating while the page is open; then up to three pictures and the facts the transcripts show Matt asks for; coordinates shown to read aloud; a described location when there is no fix; forwardable to the person with the vehicle |
-| email | Matt | every send lands as a job card (summary, navigation links, facts, pictures attached) at `MORR_NOTIFY_EMAIL` the moment it arrives |
-| `/` | anyone | a plain page; no jobs, no people |
+| `/` | anyone who is stuck | the call for help: one button shares the phone's current position (shown with accuracy and time, refreshed while the page is open), pictures from the camera or gallery with previews (shrunk on the phone before upload), short details, one Send. Then a reference, the position keeps updating, more pictures can be added |
+| `/locate/<token>` | a caller Matt is on the phone with | the same form, already bound to a job a dispatcher made and texted |
+| `/dispatch` | the operator (bearer token) | requests as they land with accuracy circle and trail, pictures, details, one-tap navigation, one-tap "text the driver" with the whole job in one text, status; and "make a link" to text someone on the phone |
+| email | Matt | every send lands as a job card (summary, navigation links, details, pictures attached) at `MORR_NOTIFY_EMAIL` the moment it arrives |
+
+`docs/SPEC.md` is the approved functional and non-functional spec (FR1 to FR9, NFR1 to NFR9),
+each traced to a test in `tests/test_spec.py`.
 
 ## Grounding
 
@@ -27,7 +30,7 @@ every example linked to its second) and, where it applies, Matt's own request pa
 morrrescue.com (Utah callers phone; others fill a form with a street address, three pictures, a
 vehicle condition description and an SMS consent box). Each requirement names the field or route
 and the test that satisfies it. `tests/test_requirements.py` has one test per requirement plus the
-constraints; 19 tests. The table `map_requirements` also still holds the superseded R01 to R16 of
+constraints, and `tests/test_spec.py` one per FR and NFR; 37 tests. The table `map_requirements` also still holds the superseded R01 to R16 of
 the earlier map build; P supersedes R.
 
 What the caller is asked, and why (evidence counts are job videos out of 860):
@@ -79,10 +82,15 @@ Lakehouse tables (tenant `matts_off_road_recovery`): `rescue_jobs`, `rescue_pins
 Open the dispatch page once as `https://mor.realtimedata.ai/dispatch?token=<token>`; the browser
 keeps it for the session.
 
-## Security
+## Security and resilience
 
-Caller pages are per-job tokens (12 random characters; 404 otherwise, 410 when closed). The
-operator side and the photos need the bearer token (constant-time compare). Pin posts are rate
-limited per IP, pictures are checked by magic bytes and capped at 8 MB each and three per send,
-every post is idempotent, and the zone's geo rules apply at the edge. The service binds
-127.0.0.1; only cloudflared reaches it.
+The form is public, so: per-IP rate limits (5 new requests a minute, 60 updates), a honeypot field,
+pictures checked by magic bytes and capped at 8 MB each and three per send, a Content-Security-Policy
+with no inline scripts, per-request tokens (404 otherwise, 410 when closed), the operator side and
+the photos behind a bearer token (constant-time compare), and the zone's geo rules at the edge. A
+retried Send returns the same request (client id) and a retried update the same pin (content hash).
+On the phone, the position goes first as its own small post, pictures upload one at a time with
+retry and backoff, and the page waits for signal when offline and resumes. A plain HTML post without
+JavaScript still creates the request and gets a confirmation page. Schema changes are additive
+columns with defaults; the lakehouse is never rebuilt. The service binds 127.0.0.1; only cloudflared
+reaches it.

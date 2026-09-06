@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}Call for help · Matt's Off Road Recovery{% endblock %}
+{% block nav %}{% endblock %}
+{% block body %}
+<div class="wrap" style="max-width:62ch" id="help" data-token="{{ token }}" data-status="{{ status }}">
+  {% if status == 'closed' %}
+  <h1>This request is closed</h1>
+  <p class="warn">If you still need help{% if callback_phone %}, call <a href="tel:{{ callback_phone }}">{{ callback_phone }}</a>{% else %}, call the number you were given{% endif %}, or <a href="/">start a new request</a>.</p>
+  {% else %}
+  <h1>Stuck? Send us where you are.</h1>
+  <p style="color:var(--ink-2);margin-top:0">Your phone's position, pictures of the situation and a few details go straight to the recovery crew. Nothing to install.</p>
+
+  <section class="step" id="step-position">
+    <p class="label">1 · Your position</p>
+    <div id="fixstatus" class="status">Asking your phone for its position…</div>
+    <div class="big" id="coords" hidden></div>
+    <div id="acc" class="mono"></div>
+    <button type="button" id="locate" class="quiet">Share my location</button>
+    <p class="hint">On the phone with us? Read the two numbers out loud. If your phone gives no position, describe where you are below.</p>
+  </section>
+
+  <form id="f" class="form" enctype="multipart/form-data" method="post" action="{% if token %}/api/pins/{{ token }}{% else %}/api/requests{% endif %}">
+    <input type="hidden" name="lat" id="lat"><input type="hidden" name="lon" id="lon"><input type="hidden" name="accuracy_m" id="accuracy_m"><input type="hidden" name="fixed_at" id="fixed_at"><input type="hidden" name="client_id" id="client_id">
+    <div class="hp"><label>Website <input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>
+
+    <section class="step">
+      <p class="label">2 · Pictures of the situation</p>
+      <label class="btn quiet filebtn">Add pictures <input type="file" id="photos" name="photos" accept="image/*" capture="environment" multiple hidden></label>
+      <div id="previews" class="previews"></div>
+      <p class="hint">The vehicle where it sits, what it is in, and the way in. Pictures are shrunk on your phone before sending so they go through on weak signal.</p>
+    </section>
+
+    <section class="step">
+      <p class="label">3 · Details</p>
+      <label class="label">Where are you, in your own words <textarea name="described_location" id="described_location" rows="2" placeholder="Road or trail name, last landmark, which turn you took"></textarea></label>
+      <div class="row">
+        <label class="label">Your name <input type="text" name="name" autocomplete="name"></label>
+        <label class="label">Callback phone <input type="tel" name="phone" autocomplete="tel" inputmode="tel"></label>
+      </div>
+      <div class="row">
+        <label class="label">Vehicle <input type="text" name="vehicle" placeholder="2019 Ford F-150, 4WD"></label>
+        <label class="label">Stuck in <select name="stuck_in"><option value="">choose</option><option>sand</option><option>mud</option><option>snow</option><option>water</option><option>rocks</option><option>a wash</option><option>a ditch</option><option>high-centered</option><option>rolled over</option><option>off the edge</option><option>broke down</option><option>other</option></select></label>
+      </div>
+      <div class="row">
+        <label class="label">Does it run? <select name="runs"><option value="">not sure</option><option value="runs and can move">runs and can move</option><option value="runs but cannot move">runs but cannot move</option><option value="will not start">will not start</option></select></label>
+        <label class="label">People with the vehicle <input type="text" name="people" inputmode="numeric" placeholder="2, one child"></label>
+      </div>
+      <label class="label">What happened <textarea name="story" rows="3" placeholder="How you got here, what you tried, anything the crew should know: water, heat, kids, a trailer"></textarea></label>
+      <label class="label">Who is filling this in <select name="reported_by"><option value="self">I am with the vehicle</option><option value="relay">I am calling for someone else</option></select></label>
+      <p class="hint" style="margin-top:0">Calling for someone else? Send them this page's address so their own phone sends its position.</p>
+      <label class="consent"><input type="checkbox" name="sms_consent"> You may text me about this rescue</label>
+    </section>
+
+    <button type="submit" id="send" class="send">Send to the crew</button>
+    <div id="result"></div>
+  </form>
+
+  <section id="received" hidden>
+    <div class="ok"><b>Received.</b> Reference <span class="mono" id="ref"></span>. Keep this page open: your position keeps updating while it is open, and you can add more pictures above{% if callback_phone %}. To talk to us, call <a href="tel:{{ callback_phone }}">{{ callback_phone }}</a>{% endif %}.</div>
+    <div id="queue" class="mono"></div>
+  </section>
+  <p class="hint">Who sees this: only the recovery crew for your request. Your position and pictures are not published anywhere.</p>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}{% if status != 'closed' %}<script src="/static/help.js?v={{ static_v }}"></script>{% endif %}{% endblock %}

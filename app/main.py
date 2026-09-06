@@ -5,9 +5,9 @@ the operator as a phone description, a hand-dropped pin that is off, or a postal
 This service replaces the typed text "this is Matt please send me your location and a picture
 of the situation" with a link.
 
-  /dispatch          the operator: make a job, one-tap text the link, watch pins land, text the driver
-  /locate/<token>    the caller: the phone's own fix (sent the moment it exists), photos, the facts
-  /                  a plain landing page; no jobs, no people, nothing public
+  /                  the call for help: position, pictures, details, one Send (no token needed)
+  /locate/<token>    the same form, already bound to a job a dispatcher made and texted
+  /dispatch          the operator: jobs as they land, pictures, navigation, text the driver, make a link
 
 Data: LanceDB tables rescue_jobs and rescue_pins in the matts_off_road_recovery tenant, written
 with merge_insert so a retried send converges. Photos on disk under data/pins/<token>/. A new pin
@@ -71,6 +71,8 @@ if not DISPATCH_TOKEN or len(DISPATCH_TOKEN) < 16:
 JOBS_SCHEMA = pa.schema([
     ("token", pa.string()), ("job_ref", pa.string()), ("caller_phone", pa.string()), ("note", pa.string()),
     ("created_at", pa.string()), ("status", pa.string()),   # open | found | closed
+    ("source", pa.string()),                                 # self | link
+    ("client_id", pa.string()),                              # idempotency key from the caller's page
 ])
 PINS_SCHEMA = pa.schema([
     ("pin_id", pa.string()), ("token", pa.string()), ("seq", pa.int64()),
@@ -105,6 +107,21 @@ app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 _lock = threading.Lock()
 _rate: dict[str, list[float]] = {}
 
+CSP = ("default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; "
+       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; "
+       "font-src https://fonts.gstatic.com; script-src 'self' https://unpkg.com; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["Content-Security-Policy"] = CSP
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "geolocation=(self), camera=(self)"
+    return resp
+
 
 # ------------------------------------------------------------------ storage
 
@@ -113,11 +130,26 @@ def db():
     return lancedb.connect(LAKE)
 
 
+_DEFAULTS = {pa.string(): "''", pa.bool_(): "false", pa.float64(): "0.0", pa.int64(): "0"}
+_checked: set[str] = set()
+
+
 def table(name: str, schema: pa.Schema):
+    """Open a table, creating it if absent and adding any column the schema gained since the
+    table was made (additive only: the lakehouse is a no-drop zone, so a schema change is a
+    new column with a default, never a rebuild)."""
     d = db()
     if name not in set(d.list_tables().tables):
         d.create_table(name, schema=schema)
-    return d.open_table(name)
+    t = d.open_table(name)
+    if name not in _checked:
+        have = set(t.schema.names)
+        missing = {f.name: _DEFAULTS.get(f.type, "''") for f in schema if f.name not in have}
+        if missing:
+            t.add_columns(missing)
+            print(f"[schema] {name}: added {sorted(missing)}", flush=True)
+        _checked.add(name)
+    return t
 
 
 def q(s: str) -> str:
@@ -133,6 +165,25 @@ def get_job(token: str) -> Optional[dict]:
         return None
     rows = table("rescue_jobs", JOBS_SCHEMA).search().where(f"token = '{q(token)}'").limit(1).to_list()
     return rows[0] if rows else None
+
+
+def make_job(job_ref: str, caller_phone: str, note: str, source: str, client_id: str = "") -> dict:
+    """Create a job; with a client_id, a retried creation returns the existing job (NFR5)."""
+    t = table("rescue_jobs", JOBS_SCHEMA)
+    if client_id:
+        cid = "".join(ch for ch in client_id if ch.isalnum() or ch in "-_")[:64]
+        if cid:
+            hit = t.search().where(f"client_id = '{q(cid)}'").limit(1).to_list()
+            if hit:
+                return hit[0]
+    else:
+        cid = ""
+    token = secrets.token_urlsafe(9).replace("-", "a").replace("_", "b")[:12]
+    row = {"token": token, "job_ref": (job_ref or "")[:120], "caller_phone": (caller_phone or "")[:40],
+           "note": (note or "")[:1000], "created_at": now_iso(), "status": "open", "source": source,
+           "client_id": cid}
+    t.merge_insert("token").when_not_matched_insert_all().execute(pa.Table.from_pylist([row], schema=JOBS_SCHEMA))
+    return row
 
 
 def pins_for(token: str) -> list[dict]:
@@ -197,6 +248,7 @@ def job_view(job: dict, pins: list[dict]) -> dict:
             described.append(p["described_location"])
     out = {"token": job["token"], "job_ref": job["job_ref"], "caller_phone": job["caller_phone"],
            "note": job["note"], "created_at": job["created_at"], "status": job["status"],
+           "source": job.get("source", "link"),
            "link": f"{BASE_URL}/locate/{job['token']}",
            "sms_link": sms_link(job["caller_phone"], caller_text(f"{BASE_URL}/locate/{job['token']}")),
            "n_fixes": len(fixes), "n_sends": len(pins), "latest": None, "described": described,
@@ -266,7 +318,7 @@ def notify(view: dict, photo_files: list[pathlib.Path]) -> None:
             msg = EmailMessage()
             l = view["latest"]
             where = (f"{l['lat']:.5f},{l['lon']:.5f} ±{int(l['accuracy_m'])} m" if l else "no phone fix yet")
-            msg["Subject"] = f"MORR pin: {view['job_ref'] or view['token']} at {where}"
+            msg["Subject"] = f"MORR call for help: {view['job_ref'] or view['token']} at {where}"
             msg["From"] = SMTP["from"] or SMTP["user"]
             msg["To"] = NOTIFY_EMAIL
             lines = [view["summary"], "", f"Dispatch page: {BASE_URL}/dispatch", f"Caller link: {view['link']}"]
@@ -308,7 +360,8 @@ def health():
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
-    return templates.TemplateResponse(request, "index.html", {"callback_phone": CALLBACK_PHONE})
+    return templates.TemplateResponse(request, "help.html", {"token": "", "status": "open",
+                                                            "callback_phone": CALLBACK_PHONE})
 
 
 @app.get("/locate/{token}", response_class=HTMLResponse)
@@ -316,60 +369,51 @@ def locate_page(request: Request, token: str):
     job = get_job(token)
     if not job:
         raise HTTPException(404, "this link is not valid")
-    return templates.TemplateResponse(request, "locate.html", {"token": token, "status": job["status"],
-                                                              "callback_phone": CALLBACK_PHONE})
+    return templates.TemplateResponse(request, "help.html", {"token": token, "status": job["status"],
+                                                            "callback_phone": CALLBACK_PHONE})
 
 
-@app.post("/api/pins/{token}")
-async def post_pin(request: Request, token: str,
-                   lat: str = Form(default=""), lon: str = Form(default=""), accuracy_m: str = Form(default=""),
-                   fixed_at: str = Form(default=""), described_location: str = Form(default=""),
-                   vehicle: str = Form(default=""), drivetrain: str = Form(default=""), fwd_works: str = Form(default=""),
-                   stuck_in: str = Form(default=""), runs: str = Form(default=""),
-                   distance_from_pavement: str = Form(default=""), road_in: str = Form(default=""),
-                   people: str = Form(default=""), children: str = Form(default=""), water: str = Form(default=""),
-                   exposure: str = Form(default=""), stuck_since: str = Form(default=""), trailer: str = Form(default=""),
-                   attended: str = Form(default=""), keys: str = Form(default=""), tried: str = Form(default=""),
-                   callback: str = Form(default=""), sms_consent: str = Form(default=""),
-                   reported_by: str = Form(default="self"),
-                   photos: list[UploadFile] = File(default=[])):
-    rate_limit(request, "pin", 40)
+@app.get("/r/{token}", response_class=HTMLResponse)
+def received_page(request: Request, token: str):
     job = get_job(token)
     if not job:
-        raise HTTPException(404, "this link is not valid")
-    if job["status"] == "closed":
-        raise HTTPException(410, "this job is closed")
+        raise HTTPException(404, "no such request")
+    return templates.TemplateResponse(request, "received.html", {"token": token, "callback_phone": CALLBACK_PHONE})
+
+
+async def store_send(request: Request, job: dict, form: dict, photos: list[UploadFile]) -> dict:
+    """Validate and store one send from the caller's page: a fix, a description, pictures, facts."""
+    lat, lon = form.get("lat", ""), form.get("lon", "")
     have_fix = bool(lat and lon)
     try:
         latf, lonf = (float(lat), float(lon)) if have_fix else (0.0, 0.0)
-        accf = float(accuracy_m) if accuracy_m else 0.0
+        accf = float(form.get("accuracy_m") or 0.0)
     except ValueError:
         raise HTTPException(422, "lat, lon and accuracy_m must be numbers")
     if have_fix and not (-90 <= latf <= 90 and -180 <= lonf <= 180):
         raise HTTPException(422, "coordinates out of range")
-    facts = {k: (v or "")[:300] for k, v in {
-        "vehicle": vehicle, "drivetrain": drivetrain, "fwd_works": fwd_works, "stuck_in": stuck_in, "runs": runs,
-        "distance_from_pavement": distance_from_pavement, "road_in": road_in, "people": people, "children": children,
-        "water": water, "exposure": exposure, "stuck_since": stuck_since, "trailer": trailer, "attended": attended,
-        "keys": keys, "tried": tried, "callback": callback}.items()}
-    facts["tried"] = (tried or "")[:1000]
+    facts = {k: (form.get(k) or "")[:300] for k in FACT_FIELDS if k != "reported_by"}
+    facts["tried"] = (form.get("tried") or "")[:1000]
+    described = (form.get("described_location") or "")[:1000]
     photos = [ph for ph in photos if ph is not None and ph.filename][:MAX_PHOTOS]
-    if not have_fix and not described_location.strip() and not any(facts.values()) and not photos:
-        raise HTTPException(422, "send a fix, a description, a picture or the facts")
+    if not have_fix and not described.strip() and not any(facts.values()) and not photos:
+        raise HTTPException(422, "send a position, a description, a picture or the details")
+    token = job["token"]
     prev = pins_for(token)
     seq = (prev[-1]["seq"] + 1) if prev else 1
-    digest = hashlib.sha256(json.dumps({"t": token, "f": fixed_at, "lat": lat, "lon": lon, "d": described_location,
-                                        "facts": facts, "n": len(photos)}, sort_keys=True).encode()).hexdigest()[:20]
+    digest = hashlib.sha256(json.dumps({"t": token, "f": form.get("fixed_at", ""), "lat": lat, "lon": lon,
+                                        "d": described, "facts": facts, "n": len(photos)},
+                                       sort_keys=True).encode()).hexdigest()[:20]
     if any(p["pin_id"] == digest for p in prev):
         return {"pin_id": digest, "seq": next(p["seq"] for p in prev if p["pin_id"] == digest), "duplicate": True}
     saved, files = [], []
     for i, ph in enumerate(photos):
         blob = await ph.read()
         if len(blob) > MAX_PHOTO_BYTES:
-            raise HTTPException(413, "a photo is over 8 MB")
+            raise HTTPException(413, "a picture is over 8 MB")
         kind = "jpg" if blob[:3] == b"\xff\xd8\xff" else "png" if blob[:8] == b"\x89PNG\r\n\x1a\n" else ""
         if not kind:
-            raise HTTPException(415, "photos must be JPEG or PNG")
+            raise HTTPException(415, "pictures must be JPEG or PNG")
         d = PINS_DIR / token
         d.mkdir(parents=True, exist_ok=True)
         pth = d / f"{digest}-{i}.{kind}"
@@ -377,11 +421,11 @@ async def post_pin(request: Request, token: str,
         saved.append(f"{token}/{pth.name}")
         files.append(pth)
     row = {"pin_id": digest, "token": token, "seq": seq, "lat": latf, "lon": lonf, "accuracy_m": accf,
-           "fixed_at": fixed_at[:40], "received_at": now_iso(),
-           "fix_source": "device" if have_fix else ("described" if described_location.strip() else "none"),
-           "described_location": described_location[:1000], **facts,
-           "sms_consent": sms_consent.lower() in ("on", "true", "1", "yes"),
-           "reported_by": "relay" if reported_by == "relay" else "self", "photo_paths": json.dumps(saved),
+           "fixed_at": (form.get("fixed_at") or "")[:40], "received_at": now_iso(),
+           "fix_source": "device" if have_fix else ("described" if described.strip() else "none"),
+           "described_location": described, **facts,
+           "sms_consent": (form.get("sms_consent") or "").lower() in ("on", "true", "1", "yes"),
+           "reported_by": "relay" if form.get("reported_by") == "relay" else "self", "photo_paths": json.dumps(saved),
            "user_agent": request.headers.get("user-agent", "")[:200]}
     t = table("rescue_pins", PINS_SCHEMA)
     t.merge_insert("pin_id").when_not_matched_insert_all().execute(pa.Table.from_pylist([row], schema=PINS_SCHEMA))
@@ -389,16 +433,64 @@ async def post_pin(request: Request, token: str,
     return {"pin_id": digest, "seq": seq, "duplicate": False}
 
 
+def _form_fields(form) -> dict:
+    return {k: v for k, v in form.multi_items() if isinstance(v, str)}
+
+
+def _wants_html(request: Request) -> bool:
+    return request.headers.get("sec-fetch-mode", "") == "navigate" or (
+        "text/html" in request.headers.get("accept", "") and "application/json" not in request.headers.get("accept", ""))
+
+
+@app.post("/api/requests")
+async def create_request(request: Request):
+    """The public call for help (FR1, FR5). One multipart post creates the job and stores the
+    first send. `website` is a honeypot: a filled value is a bot and gets a fake success (NFR4).
+    `client_id` makes a retried Send return the same job (NFR5)."""
+    rate_limit(request, "request", 5)
+    form = await request.form()
+    fields = _form_fields(form)
+    photos = [v for k, v in form.multi_items() if k == "photos" and not isinstance(v, str)]
+    if fields.get("website"):
+        return {"token": "", "ref": "", "ok": True}
+    job = make_job(fields.get("name", ""), fields.get("phone", ""), fields.get("story", ""), "self",
+                   fields.get("client_id", ""))
+    fields.setdefault("callback", fields.get("phone", ""))
+    existing = pins_for(job["token"])
+    if not existing or fields.get("lat") or fields.get("described_location") or photos:
+        try:
+            await store_send(request, job, fields, photos)
+        except HTTPException as e:
+            if e.status_code == 422 and existing:
+                pass
+            else:
+                raise
+    if _wants_html(request):
+        return templates.TemplateResponse(request, "received.html", {"token": job["token"],
+                                                                     "callback_phone": CALLBACK_PHONE})
+    return {"token": job["token"], "ref": job["token"], "ok": True}
+
+
+@app.post("/api/pins/{token}")
+async def post_pin(request: Request, token: str):
+    """A later send on an existing request: a fresh fix, more pictures, more details."""
+    rate_limit(request, "pin", 60)
+    job = get_job(token)
+    if not job:
+        raise HTTPException(404, "this link is not valid")
+    if job["status"] == "closed":
+        raise HTTPException(410, "this request is closed")
+    form = await request.form()
+    photos = [v for k, v in form.multi_items() if k == "photos" and not isinstance(v, str)]
+    return await store_send(request, job, _form_fields(form), photos)
+
+
 # ------------------------------------------------------------------ routes: operator
 
 @app.post("/api/jobs")
 def create_job(body: dict, who: str = Depends(dispatcher)):
-    token = secrets.token_urlsafe(9).replace("-", "a").replace("_", "b")[:12]
-    row = {"token": token, "job_ref": str(body.get("job_ref", ""))[:120],
-           "caller_phone": str(body.get("caller_phone", ""))[:40], "note": str(body.get("note", ""))[:500],
-           "created_at": now_iso(), "status": "open"}
-    t = table("rescue_jobs", JOBS_SCHEMA)
-    t.merge_insert("token").when_not_matched_insert_all().execute(pa.Table.from_pylist([row], schema=JOBS_SCHEMA))
+    row = make_job(str(body.get("job_ref", "")), str(body.get("caller_phone", "")), str(body.get("note", "")), "link")
+    token = row["token"]
     link = f"{BASE_URL}/locate/{token}"
     text = caller_text(link)
     return {"token": token, "link": link, "text": text, "sms_link": sms_link(row["caller_phone"], text)}
@@ -428,7 +520,7 @@ def set_status(token: str, body: dict, who: str = Depends(dispatcher)):
     status = body.get("status", "")
     if status not in ("open", "found", "closed"):
         raise HTTPException(422, "status must be open, found or closed")
-    row = {**job, "status": status}
+    row = {**{"source": "link", "client_id": ""}, **job, "status": status}
     t = table("rescue_jobs", JOBS_SCHEMA)
     t.merge_insert("token").when_matched_update_all().execute(pa.Table.from_pylist([row], schema=JOBS_SCHEMA))
     return {"token": token, "status": status}

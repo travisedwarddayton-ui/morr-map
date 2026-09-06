@@ -35,6 +35,14 @@ def auth():
     return {"Authorization": f"Bearer {TOKEN}"}
 
 
+@pytest.fixture(autouse=True)
+def fresh_rate_limit():
+    """Every test is its own caller: the per-IP limit is a real control, not a test artefact."""
+    import app.main as m
+    m._rate.clear()
+    yield
+
+
 def png_bytes() -> bytes:
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
@@ -56,7 +64,8 @@ def test_p01_link_captures_the_phones_own_fix(client, auth):
     j = new_job(client, auth)
     page = client.get(f"/locate/{j['token']}")
     assert page.status_code == 200
-    assert "navigator.geolocation" in page.text and "enableHighAccuracy" in page.text
+    js = client.get("/static/help.js").text
+    assert "navigator.geolocation" in js and "enableHighAccuracy" in js
     assert "Street" not in page.text and "Postal" not in page.text          # no address form
     r = client.post(f"/api/pins/{j['token']}", data={"lat": "37.1", "lon": "-113.3", "accuracy_m": "9",
                                                       "fixed_at": "2026-09-06T00:00:00Z"})
@@ -79,8 +88,8 @@ def test_p02_accuracy_time_trail_and_last_known(client, auth):
 
 def test_p03_first_fix_auto_sent_before_typing(client, auth):
     j = new_job(client, auth)
-    page = client.get(f"/locate/{j['token']}").text
-    assert "send(true)" in page and "watchPosition" in page                # auto-send on first fix, keep sending
+    js = client.get("/static/help.js").text
+    assert "locate();" in js and "watchPosition" in js and "sendFix" in js   # ask on load, keep sending
     # the auto-send carries only the fix; that alone must be accepted
     r = client.post(f"/api/pins/{j['token']}", data={"lat": "37.1", "lon": "-113.3", "accuracy_m": "20", "fixed_at": "2026-09-06T00:00:00Z"})
     assert r.status_code == 200 and r.json()["seq"] == 1
@@ -96,7 +105,7 @@ def test_p04_no_fix_description_and_read_aloud(client, auth):
     assert v["latest"] is None and v["described"] == ["past the cattle guard, second left"]
     assert "No phone fix. Described:" in v["summary"]
     page = client.get(f"/locate/{t}").text
-    assert "Read the two numbers above out loud" in page
+    assert "Read the two numbers out loud" in page
 
 
 # ---------------------------------------------------------------- information (P05 to P12)
@@ -170,7 +179,7 @@ def test_p13_relay_caller_recorded_and_forwardable(client, auth):
     j = new_job(client, auth)
     client.post(f"/api/pins/{j['token']}", data={"described_location": "husband says Lake Mead", "reported_by": "relay"})
     assert view(client, auth, j["token"])["facts"]["reported_by"] == "relay"
-    assert "Forward this same link" in client.get(f"/locate/{j['token']}").text
+    assert "Calling for someone else" in client.get(f"/locate/{j['token']}").text
 
 
 def test_p14_one_tap_text_with_prefilled_link(client, auth):
@@ -202,7 +211,7 @@ def test_p16_callback_and_sms_consent(client, auth):
     v = _facts_job(client, auth, callback="435-555-0199", sms_consent="on")
     assert v["facts"]["callback"] == "435-555-0199" and v["facts"]["sms_consent"] is True
     page = client.get(f"/locate/{new_job(client, auth)['token']}").text
-    assert 'name="sms_consent"' in page and 'name="callback"' in page
+    assert 'name="sms_consent"' in page and 'name="phone"' in page
 
 
 # ---------------------------------------------------------------- constraints (C02 C03 C04)
@@ -210,7 +219,7 @@ def test_p16_callback_and_sms_consent(client, auth):
 def test_c02_nothing_assumed_without_configuration(client):
     h = client.get("/health").json()
     assert h["notify"] is False                                             # no address given, no mail attempted
-    assert "call the number you were given" in client.get("/").text or "call " in client.get("/").text
+    assert "tel:" not in client.get("/").text
 
 
 def test_c03_idempotent_pin_posts(client, auth):
@@ -224,4 +233,4 @@ def test_c03_idempotent_pin_posts(client, auth):
 
 def test_c04_nothing_public_lists_jobs(client, auth):
     assert client.get("/api/jobs").status_code == 401
-    assert client.get("/").status_code == 200 and "locate/" not in client.get("/").text
+    assert client.get("/").status_code == 200 and "/locate/" not in client.get("/").text.split('id="received"')[0]

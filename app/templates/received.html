@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Received · Matt's Off Road Recovery{% endblock %}
+{% block nav %}{% endblock %}
+{% block body %}
+<div class="wrap" style="max-width:62ch">
+  <h1>Received</h1>
+  <div class="ok">Your request reached the recovery crew. Reference <span class="mono">{{ token }}</span>.{% if callback_phone %} To talk to us, call <a href="tel:{{ callback_phone }}">{{ callback_phone }}</a>.{% endif %}</div>
+  <p>To send a fresh position or more pictures, open <a href="/locate/{{ token }}">your request page</a> on the phone that is with the vehicle.</p>
+</div>
+{% endblock %}
